@@ -390,7 +390,8 @@ int main(int argc, char** argv)
 
     // default MP interface type is local MP
     // this will be changed if a LAN or netplay session is initiated
-    setMPInterface(MPInterface_Local);
+    // MELONDS_NIFI_ESP32 (a port, or "auto"): a real DS through an ESP32 board instead (net/ESP32MP.h), for now
+    setMPInterface(getenv("MELONDS_NIFI_ESP32") ? MPInterface_ESP32 : MPInterface_Local);
 
     NetInit();
 

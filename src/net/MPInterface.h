@@ -32,6 +32,7 @@ enum MPInterfaceType
     MPInterface_Local,
     MPInterface_LAN,
     MPInterface_Netplay,
+    MPInterface_ESP32, // a real DS through an ESP32 board (ESP32MP.h)
 };
 
 struct MPPacketHeader

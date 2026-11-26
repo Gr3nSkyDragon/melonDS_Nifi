@@ -9,7 +9,15 @@ add_library(net-utils STATIC
     LAN.cpp
     Netplay.cpp
     MPInterface.cpp
+    ESP32MP.cpp
+    esp32/uds-esp32.c
+    esp32/esp32-serial.c
 )
+
+if (WIN32)
+    # esp32/esp32-serial.c finds the board by its USB ids
+    target_link_libraries(net-utils PRIVATE setupapi)
+endif()
 
 target_include_directories(net-utils PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
