@@ -59,6 +59,11 @@ int EnvInt(const char* name, int fallback)
 void RxTrampoline(void* context, const UDSEsp32NifiRx* rx) { static_cast<ESP32MP*>(context)->OnRx(rx); }
 void TxTrampoline(void* context, const UDSEsp32NifiTx* tx) { static_cast<ESP32MP*>(context)->OnTx(tx); }
 void StatusTrampoline(void* context, uint8_t type, int32_t result) { static_cast<ESP32MP*>(context)->OnStatus(type, result); }
+void TxDoneTrampoline(void* context, bool acked, const uint8_t* frame, size_t copied, size_t length)
+{
+    (void)length;
+    static_cast<ESP32MP*>(context)->OnTxDone(acked, frame, copied);
+}
 void LogTrampoline(void* context, const char* text, size_t length)
 {
     (void)context;
@@ -98,6 +103,10 @@ ESP32MP::ESP32MP() noexcept
     else AckMode = UDS_ESP32_NIFI_ACK_REPLY; // the true bitmask, once the reply has been heard
     AckDelayUs = (u16)EnvInt("MELONDS_NIFI_ACK_DELAY", AckMode == UDS_ESP32_NIFI_ACK_REPLY ? 2000 : 150);
     ReplyTimeoutMs = EnvInt("MELONDS_NIFI_REPLY_TIMEOUT", 30);
+    const char* count = std::getenv("MELONDS_NIFI_ACK_COUNT");
+    if (count && std::strcmp(count, "melonds") == 0) AckCountFromMelonDS = true;
+    else if (count && *count) AckCount = (u16)std::strtoul(count, nullptr, 0);
+    QuickAuth = EnvInt("MELONDS_NIFI_QUICK_AUTH", 1) != 0;
 }
 
 ESP32MP::~ESP32MP() noexcept
@@ -174,6 +183,7 @@ bool ESP32MP::Open()
     handlers.nifiRx = RxTrampoline;
     handlers.nifiTx = TxTrampoline;
     handlers.status = StatusTrampoline;
+    handlers.txDoneFrame = TxDoneTrampoline;
     handlers.log = LogTrampoline;
     if (!udsEsp32Open(Esp.get(), PortName.empty() ? nullptr : PortName.c_str(), &handlers))
     {
@@ -190,7 +200,8 @@ bool ESP32MP::Open()
     }
     if (!udsEsp32HasNifiHost(Esp.get()))
     {
-        Log(LogLevel::Error, "ESP32 NiFi: firmware %u.%u has no DS host mode (feature 0x10)\n", Esp->info.major, Esp->info.minor);
+        Log(LogLevel::Error, "ESP32 NiFi: firmware %u.%u has no DS host mode (feature 0x10): flash esp32-uds-bridge's uds line "
+            "with this release's firmware (uds-esp32-setup, \"3DS + DS\")\n", Esp->info.major, Esp->info.minor);
         udsEsp32Close(Esp.get());
         Esp.reset();
         return false;
@@ -205,8 +216,9 @@ bool ESP32MP::Open()
     Running = true;
     LastReport = std::chrono::steady_clock::now();
     OpenLogs();
-    LogLine("board ready, firmware %u.%u; ACK mode %02X, delay %u us; reply timeout %d ms", Esp->info.major, Esp->info.minor, AckMode,
-            AckDelayUs, ReplyTimeoutMs);
+    LogLine("board ready, firmware %u.%u; ACK mode %02X, delay %u us, count %s%04X; reply timeout %d ms; quick authentication %s",
+            Esp->info.major, Esp->info.minor, AckMode, AckDelayUs, AckCountFromMelonDS ? "melonDS's, first " : "", AckCount,
+            ReplyTimeoutMs, QuickAuth ? "on" : "off");
     Reader = std::thread([this] { ReaderLoop(); });
     return true;
 }
@@ -333,6 +345,19 @@ int ESP32MP::SendPacket(int inst, u8* data, int len, u64 timestamp)
         return len;
     }
     if (!Hosting) return 0; // a host beacons before anything else
+    if ((fc & 0x00FC) == 0x00B0 && f.length >= 30 && (f.mpdu[26] | (f.mpdu[27] << 8)) == 2)
+    {
+        // melonDS's own answer to an authentication the bridge has answered already (QuickAuth): not sent again.
+        std::lock_guard<std::mutex> qlock(QueueLock);
+        auto it = QuickAuthAt.find(MacKey(f.mpdu + 4));
+        if (it != QuickAuthAt.end() && std::chrono::steady_clock::now() - it->second < std::chrono::seconds(2))
+        {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - it->second).count();
+            QuickAuthAt.erase(it);
+            LogLine("melonDS's authentication response (status %u) dropped: answered %.1f ms earlier", f.mpdu[28] | (f.mpdu[29] << 8), ms);
+            return len;
+        }
+    }
     if ((fc & 0x00FC) == 0x0010 && f.length >= 30)
     {
         // An association response: the client's AID, for its replies.
@@ -399,7 +424,7 @@ int ESP32MP::SendAck(int inst, u8* data, int len, u64 timestamp)
     (void)inst;
     (void)timestamp;
     Frame f;
-    if (ParseFrame(data, len, f) && f.length >= 26) AckCount = f.mpdu[24] | (f.mpdu[25] << 8);
+    if (AckCountFromMelonDS && ParseFrame(data, len, f) && f.length >= 26) AckCount = f.mpdu[24] | (f.mpdu[25] << 8);
     return len;
 }
 
@@ -478,6 +503,12 @@ void ESP32MP::OnRx(const UDSEsp32NifiRx* rx)
     std::memcpy(packet.data() + 12, m, withFcs);
     PcapFrame(m, mpduLength);
 
+    // An open-system authentication request to the emulated host: answered from here at once (QuickAuth). Under PortLock (this
+    // runs inside udsEsp32Poll), so the board can be written to directly.
+    if (QuickAuth && Hosting && mpduLength >= 30 && (m[0] & 0xFC) == 0xB0 && MacEqual(m + 4, HostMac) && (m[24] | (m[25] << 8)) == 0 &&
+        (m[26] | (m[27] << 8)) == 1)
+        QuickAuthenticate(m);
+
     std::lock_guard<std::mutex> lock(QueueLock);
     if (((m[0] >> 2) & 3) == 2 && MacEqual(m + 16, kMpReply))
     {
@@ -505,6 +536,37 @@ void ESP32MP::OnRx(const UDSEsp32NifiRx* rx)
         LogLine("in: fc %04X from %02X:%02X:%02X:%02X:%02X:%02X to %02X:%02X:%02X:%02X:%02X:%02X, %zu B, rssi %d", fc, m[10], m[11],
                 m[12], m[13], m[14], m[15], m[4], m[5], m[6], m[7], m[8], m[9], mpduLength, rx->rssi);
     if (Packets.size() < 256) Packets.push_back(std::move(packet));
+}
+
+void ESP32MP::OnTxDone(bool acked, const u8* frame, size_t copied)
+{
+    if (copied < 24 || ((frame[0] >> 2) & 3) != 0) return;
+    const u16 fc = frame[0] | (frame[1] << 8);
+    const char* what = (fc & 0xFC) == 0xB0 ? "authentication" : (fc & 0xFC) == 0x10 ? "association response" : "management frame";
+    LogLine("delivery: %s (fc %04X) to %02X:%02X:%02X:%02X:%02X:%02X %s", what, fc, frame[4], frame[5], frame[6], frame[7], frame[8],
+            frame[9], acked ? "acknowledged" : "NOT ACKNOWLEDGED (the DS did not get it)");
+}
+
+void ESP32MP::QuickAuthenticate(const u8* request)
+{
+    // The answer an open-system host always gives: transaction 2, status 0. From the host's address, at 2 Mbps.
+    u8 frame[30] = {};
+    frame[0] = 0xB0; // authentication
+    std::memcpy(frame + 4, request + 10, 6);
+    std::memcpy(frame + 10, HostMac, 6);
+    std::memcpy(frame + 16, HostMac, 6);
+    const u16 sc = (u16)((MgmtSeq++ & 0x0FFF) << 4);
+    frame[22] = (u8)sc;
+    frame[23] = (u8)(sc >> 8);
+    frame[26] = 2; // transaction 2; algorithm 0 and status 0 are the zeros around it
+    udsEsp32TxFrame(Esp.get(), 0, 4, frame, sizeof(frame));
+    PcapFrame(frame, sizeof(frame));
+    {
+        std::lock_guard<std::mutex> lock(QueueLock);
+        QuickAuthAt[MacKey(request + 10)] = std::chrono::steady_clock::now();
+    }
+    LogLine("quick authentication: answered %02X:%02X:%02X:%02X:%02X:%02X", request[10], request[11], request[12], request[13],
+            request[14], request[15]);
 }
 
 void ESP32MP::OnTx(const UDSEsp32NifiTx* tx)

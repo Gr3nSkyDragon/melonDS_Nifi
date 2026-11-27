@@ -84,6 +84,8 @@ public:
     void OnRx(const UDSEsp32NifiRx* rx);
     void OnTx(const UDSEsp32NifiTx* tx);
     void OnStatus(u8 type, s32 result);
+    // Whether the DS acknowledged a unicast management frame (an authentication or association response) the board sent.
+    void OnTxDone(bool acked, const u8* frame, size_t copied);
 
 private:
     bool Open();
@@ -135,7 +137,18 @@ private:
 
     u8 AckMode;
     u16 AckDelayUs = 150;
-    u16 AckCount = 0x0580;
+    // The MP ACK's count: the time until the next CMD or beacon, in 10 us, for which a client sleeps. melonDS's own (a real
+    // host's ~14 ms) had the retail DS asleep for most of the CMDs melonDS sends in bursts, a few ms apart; a short fixed one
+    // keeps it awake, as pictochat-host's 0x54 does. MELONDS_NIFI_ACK_COUNT: a number, or "melonds" for melonDS's own.
+    u16 AckCount = 0x0054;
+    bool AckCountFromMelonDS = false;
+    // Authentication answered by the bridge at once (MELONDS_NIFI_QUICK_AUTH, on unless 0): melonDS's own answer takes ~40 ms
+    // (the emulated DS handles the request when it next runs), at the edge of what a retail DS waits for. The request still
+    // goes to melonDS; its late answer to a client answered here is dropped.
+    bool QuickAuth = true;
+    std::map<u64, std::chrono::steady_clock::time_point> QuickAuthAt;
+    u16 MgmtSeq = 0;
+    void QuickAuthenticate(const u8* request);
     int ReplyTimeoutMs = 30;
     std::string PortName;
 
