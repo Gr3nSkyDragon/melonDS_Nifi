@@ -19,11 +19,15 @@ Plug an ESP32-S3 board in by its native USB port and run firmware\uds-esp32-setu
 
 2. Run melonDS
 --------------
-Start melonDS.exe with the board plugged in. It finds the board by its USB ids; open the game's wireless room in melonDS, and
-join it from the retail DS.
+Start melonDS.exe with the board plugged in, open Config > Wifi settings, tick "Use an ESP32 board for local wireless" and
+press OK (once: it is saved). The board is found by its USB ids; if that fails, type its port (COM5, say) in "Board's port".
+Then open the game's wireless room in melonDS, and join it from the retail DS.
+
+While the ESP32 board is on, local multiplayer with other melonDS instances and LAN play are off; untick it to get them back.
+It takes effect the next time a game turns on its local wireless.
 
 Optional settings, as environment variables set before starting melonDS.exe:
-  MELONDS_NIFI_ESP32        the board's port (COM5), instead of finding it by its USB ids
+  MELONDS_NIFI_ESP32        the board's port (COM5), or auto: turns the ESP32 board on whatever the Wifi settings say
   MELONDS_NIFI_ACK          reply (default), optimistic or pessimistic: when the board sends the ACK after a CMD
   MELONDS_NIFI_ACK_DELAY    the ACK's fallback (reply) or its time (the others), in microseconds
   MELONDS_NIFI_QUICK_AUTH   1 (default): the board answers the DS's authentication itself; 0: melonDS does

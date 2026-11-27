@@ -58,6 +58,7 @@
 #include "ArchiveUtil.h"
 #include "CameraManager.h"
 #include "MPInterface.h"
+#include "ESP32MP.h"
 #include "Net.h"
 
 #include "CLI.h"
@@ -213,6 +214,19 @@ void pathInit()
     }
 }
 
+
+bool esp32ForcedByEnv()
+{
+    const char* env = getenv("MELONDS_NIFI_ESP32");
+    return env && *env;
+}
+
+MPInterfaceType defaultMPInterface()
+{
+    Config::Table cfg = Config::GetGlobalTable();
+    ESP32MP::ConfigPort = cfg.GetString("ESP32.Port");
+    return (esp32ForcedByEnv() || cfg.GetBool("ESP32.Enabled")) ? MPInterface_ESP32 : MPInterface_Local;
+}
 
 void setMPInterface(MPInterfaceType type)
 {
@@ -390,8 +404,8 @@ int main(int argc, char** argv)
 
     // default MP interface type is local MP
     // this will be changed if a LAN or netplay session is initiated
-    // MELONDS_NIFI_ESP32 (a port, or "auto"): a real DS through an ESP32 board instead (net/ESP32MP.h), for now
-    setMPInterface(getenv("MELONDS_NIFI_ESP32") ? MPInterface_ESP32 : MPInterface_Local);
+    // or a real DS through an ESP32 board (net/ESP32MP.h): the Wifi settings' checkbox, or MELONDS_NIFI_ESP32 (a port, or "auto")
+    setMPInterface(defaultMPInterface());
 
     NetInit();
 

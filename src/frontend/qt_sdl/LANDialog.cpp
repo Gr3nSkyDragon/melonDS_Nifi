@@ -97,7 +97,7 @@ void LANStartHostDialog::done(int r)
     }
     else
     {
-        setMPInterface(MPInterface_Local);
+        setMPInterface(defaultMPInterface());
     }
 
     QDialog::done(r);
@@ -238,7 +238,7 @@ void LANStartClientDialog::done(int r)
     else
     {
         lan().EndDiscovery();
-        setMPInterface(MPInterface_Local);
+        setMPInterface(defaultMPInterface());
     }
 
     QDialog::done(r);
@@ -343,7 +343,7 @@ void LANDialog::done(int r)
     }
 
     lan().EndSession();
-    setMPInterface(MPInterface_Local);
+    setMPInterface(defaultMPInterface());
 
     QDialog::done(r);
 }

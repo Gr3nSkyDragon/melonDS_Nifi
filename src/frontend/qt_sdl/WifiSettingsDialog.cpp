@@ -26,6 +26,7 @@
 
 #include "Net.h"
 #include "Net_PCap.h"
+#include "MPInterface.h"
 
 #include "WifiSettingsDialog.h"
 #include "ui_WifiSettingsDialog.h"
@@ -84,7 +85,24 @@ WifiSettingsDialog::WifiSettingsDialog(QWidget* parent) : QDialog(parent), ui(ne
     ui->rbIndirectMode->setChecked(!direct);
     if (!haspcap) ui->rbDirectMode->setEnabled(false);
 
+    // The ESP32 board for local wireless. MELONDS_NIFI_ESP32 turns it on (and names the port) whatever is saved here.
+    std::string port = cfg.GetString("ESP32.Port");
+    ui->txtESP32Port->setText(port == "auto" ? "" : QString::fromStdString(port));
+    if (esp32ForcedByEnv())
+    {
+        ui->cbESP32->setChecked(true);
+        ui->cbESP32->setEnabled(false);
+        ui->txtESP32Port->setEnabled(false);
+        ui->lblESP32Port->setEnabled(false);
+        ui->cbESP32->setToolTip("On: set by the MELONDS_NIFI_ESP32 environment variable");
+    }
+    else
+    {
+        ui->cbESP32->setChecked(cfg.GetBool("ESP32.Enabled"));
+    }
+
     updateAdapterControls();
+    updateESP32Controls();
 }
 
 WifiSettingsDialog::~WifiSettingsDialog()
@@ -118,6 +136,21 @@ void WifiSettingsDialog::done(int r)
         else
         {
             cfg.SetString("LAN.Device", adapters[sel].DeviceName);
+        }
+
+        if (!esp32ForcedByEnv())
+        {
+            bool esp32 = ui->cbESP32->isChecked();
+            std::string port = ui->txtESP32Port->text().trimmed().toStdString();
+            if (port.empty()) port = "auto";
+            bool changed = esp32 != cfg.GetBool("ESP32.Enabled") || port != cfg.GetString("ESP32.Port");
+            cfg.SetBool("ESP32.Enabled", esp32);
+            cfg.SetString("ESP32.Port", port);
+
+            // Outside a LAN or netplay session, switch local wireless over now (a LAN session goes back to it when it ends).
+            melonDS::MPInterfaceType type = melonDS::MPInterface::GetType();
+            if (changed && (type == melonDS::MPInterface_Local || type == melonDS::MPInterface_ESP32))
+                setMPInterface(defaultMPInterface());
         }
 
         Config::Save();
@@ -161,6 +194,19 @@ void WifiSettingsDialog::on_cbxDirectAdapter_currentIndexChanged(int sel)
              adapter->IP_v4[0], adapter->IP_v4[1],
              adapter->IP_v4[2], adapter->IP_v4[3]);
     ui->lblAdapterIP->setText(QString(tmp));
+}
+
+void WifiSettingsDialog::on_cbESP32_toggled(bool checked)
+{
+    (void)checked;
+    updateESP32Controls();
+}
+
+void WifiSettingsDialog::updateESP32Controls()
+{
+    bool enable = !esp32ForcedByEnv() && ui->cbESP32->isChecked();
+    ui->txtESP32Port->setEnabled(enable);
+    ui->lblESP32Port->setEnabled(enable);
 }
 
 void WifiSettingsDialog::updateAdapterControls()

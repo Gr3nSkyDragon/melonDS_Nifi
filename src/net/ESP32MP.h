@@ -55,7 +55,8 @@ namespace melonDS
 //   CMD, before the reply has been heard, so their bitmask is a guess: optimistic (every client heard) or pessimistic (none).
 // - The DS's replies come back for RecvReplies; everything else it sends for RecvPacket.
 //
-// First-test settings, from the environment: MELONDS_NIFI_ESP32 (the board's port, or "auto"), MELONDS_NIFI_ACK ("reply",
+// On with Config > Wifi settings' ESP32 checkbox (ESP32.Enabled, ESP32.Port: ConfigPort), or MELONDS_NIFI_ESP32. First-test
+// settings, from the environment: MELONDS_NIFI_ESP32 (the board's port, or "auto"; overrides the Wifi settings), MELONDS_NIFI_ACK ("reply",
 // "optimistic" or "pessimistic"), MELONDS_NIFI_ACK_DELAY (microseconds after the CMD's transmit-done: the fallback for "reply",
 // 2000; the ACK's time for the others, 150) and MELONDS_NIFI_REPLY_TIMEOUT (the most milliseconds RecvReplies waits for the
 // board's report on the CMD, 30).
@@ -63,6 +64,9 @@ class ESP32MP : public MPInterface
 {
 public:
     ESP32MP() noexcept;
+    // The board's port when MELONDS_NIFI_ESP32 does not name one: the frontend's Wifi settings ("auto" or empty: found by its USB
+    // ids). Read when an ESP32MP is made.
+    static std::string ConfigPort;
     ESP32MP(const ESP32MP&) = delete;
     ESP32MP& operator=(const ESP32MP&) = delete;
     ~ESP32MP() noexcept override;

@@ -93,10 +93,13 @@ bool ParseFrame(const u8* data, int len, Frame& out)
 
 }
 
+std::string ESP32MP::ConfigPort;
+
 ESP32MP::ESP32MP() noexcept
 {
     const char* port = std::getenv("MELONDS_NIFI_ESP32");
-    if (port && std::strcmp(port, "auto") != 0) PortName = port;
+    if (!port || !*port) port = ConfigPort.c_str();
+    if (*port && std::strcmp(port, "auto") != 0) PortName = port;
     const char* ack = std::getenv("MELONDS_NIFI_ACK");
     if (ack && std::strcmp(ack, "optimistic") == 0) AckMode = UDS_ESP32_NIFI_ACK_FIXED | UDS_ESP32_NIFI_ACK_OPTIMISTIC;
     else if (ack && std::strcmp(ack, "pessimistic") == 0) AckMode = UDS_ESP32_NIFI_ACK_FIXED;
