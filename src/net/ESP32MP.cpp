@@ -101,6 +101,8 @@ ESP32MP::ESP32MP() noexcept
     if (!port || !*port) port = ConfigPort.c_str();
     if (*port && std::strcmp(port, "auto") != 0) PortName = port;
     const char* ack = std::getenv("MELONDS_NIFI_ACK");
+    AckModeFromEnv = ack && *ack;
+    AckDelayFromEnv = std::getenv("MELONDS_NIFI_ACK_DELAY") && *std::getenv("MELONDS_NIFI_ACK_DELAY");
     if (ack && std::strcmp(ack, "optimistic") == 0) AckMode = UDS_ESP32_NIFI_ACK_FIXED | UDS_ESP32_NIFI_ACK_OPTIMISTIC;
     else if (ack && std::strcmp(ack, "pessimistic") == 0) AckMode = UDS_ESP32_NIFI_ACK_FIXED;
     else AckMode = UDS_ESP32_NIFI_ACK_REPLY; // the true bitmask, once the reply has been heard
@@ -110,6 +112,10 @@ ESP32MP::ESP32MP() noexcept
     if (count && std::strcmp(count, "melonds") == 0) AckCountFromMelonDS = true;
     else if (count && *count) AckCount = (u16)std::strtoul(count, nullptr, 0);
     QuickAuth = EnvInt("MELONDS_NIFI_QUICK_AUTH", 1) != 0;
+    QuickAssoc = EnvInt("MELONDS_NIFI_QUICK_ASSOC", -1);
+    BeaconPace = EnvInt("MELONDS_NIFI_BEACON_PACE", -1);
+    EarlyAckOptIn = EnvInt("MELONDS_NIFI_EARLY_ACK", 0) != 0;
+    AssocQuietOptIn = EnvInt("MELONDS_NIFI_ASSOC_QUIET", 0) != 0;
 }
 
 ESP32MP::~ESP32MP() noexcept
@@ -219,17 +225,35 @@ bool ESP32MP::Open()
     Running = true;
     LastReport = std::chrono::steady_clock::now();
     OpenLogs();
-    LogLine("board ready, firmware %u.%u; ACK mode %02X, delay %u us, count %s%04X; reply timeout %d ms; quick authentication %s",
+    LogLine("board ready, firmware %u.%u; ACK mode %02X, delay %u us, count %s%04X; reply timeout %d ms; quick authentication %s; "
+            "quick association %s",
             Esp->info.major, Esp->info.minor, AckMode, AckDelayUs, AckCountFromMelonDS ? "melonDS's, first " : "", AckCount,
-            ReplyTimeoutMs, QuickAuth ? "on" : "off");
+            ReplyTimeoutMs, QuickAuth ? "on" : "off",
+            QuickAssoc == 0 ? "off" : QuickAssoc > 0 ? "every host" : "Download Play hosts");
+    LogLine("bridge beacon clock: %s", BeaconPace == 0 ? "off" : BeaconPace > 0 ? "every host" : "Download Play hosts");
     Reader = std::thread([this] { ReaderLoop(); });
+    Pacer = std::thread([this] { PacerLoop(); });
     return true;
 }
 
 void ESP32MP::Close()
 {
     Running = false;
+    PaceCv.notify_all();
     if (Reader.joinable()) Reader.join();
+    if (Pacer.joinable()) Pacer.join();
+    if (ClockTicks)
+        LogLine("bridge beacon clock: %llu beacons sent, %u from melonDS, %u repeats, %u slots skipped after associations",
+                (unsigned long long)ClockTicks, BeaconsFromMelonDS, BeaconRepeats, BeaconsSkipped);
+    {
+        std::lock_guard<std::mutex> lock(PaceLock);
+        BeaconQueue.clear();
+        LastSentBeacon.mpdu.clear();
+        ClockRunning = false;
+        PacingThisHost = false;
+        ClockTicks = 0;
+        BeaconsFromMelonDS = BeaconRepeats = BeaconsSkipped = 0;
+    }
     if (Esp)
     {
         std::lock_guard<std::mutex> lock(PortLock);
@@ -306,6 +330,14 @@ void ESP32MP::StartHost(u8 channel, const u8* mac, u16 beaconTu)
     BeaconTu = beaconTu;
     std::memcpy(HostMac, mac, 6);
     LastBeacon.clear();
+    {
+        // A new host: its beacons decide again whether the bridge's clock sends them.
+        std::lock_guard<std::mutex> lock(PaceLock);
+        PacingThisHost = false;
+        ClockRunning = false;
+        BeaconQueue.clear();
+        LastSentBeacon.mpdu.clear();
+    }
     Log(LogLevel::Info, "ESP32 NiFi: hosting as %02X:%02X:%02X:%02X:%02X:%02X on channel %u, beacon every %u TU\n", mac[0], mac[1],
         mac[2], mac[3], mac[4], mac[5], channel, beaconTu);
     LogLine("hosting as %02X:%02X:%02X:%02X:%02X:%02X on channel %u, beacon every %u TU", mac[0], mac[1], mac[2], mac[3], mac[4],
@@ -339,8 +371,11 @@ int ESP32MP::SendPacket(int inst, u8* data, int len, u64 timestamp)
             LogLine("channel %u -> %u", Channel, f.channel);
             Channel = f.channel;
         }
-        udsEsp32TxFrame(Esp.get(), 0, f.rate == 0x14 ? 4 : 2, f.mpdu, f.length);
-        PcapFrame(f.mpdu, f.length);
+        if (!PaceBeacon(f.mpdu, f.length, f.rate == 0x14 ? 4 : 2))
+        {
+            udsEsp32TxFrame(Esp.get(), 0, f.rate == 0x14 ? 4 : 2, f.mpdu, f.length);
+            PcapFrame(f.mpdu, f.length);
+        }
         const auto now = std::chrono::steady_clock::now();
         if (now - LastBeaconAt > std::chrono::milliseconds(200))
             LogLine("beacon burst on channel %u (interval %u TU, %d B)", f.channel, tu, f.length);
@@ -356,8 +391,12 @@ int ESP32MP::SendPacket(int inst, u8* data, int len, u64 timestamp)
         if (it != QuickAuthAt.end() && std::chrono::steady_clock::now() - it->second < std::chrono::seconds(2))
         {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - it->second).count();
+            const u64 client = it->first;
             QuickAuthAt.erase(it);
             LogLine("melonDS's authentication response (status %u) dropped: answered %.1f ms earlier", f.mpdu[28] | (f.mpdu[29] << 8), ms);
+            auto held = HeldAssoc.find(client);
+            if (held != HeldAssoc.end())
+                held->second.releaseAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
             return len;
         }
     }
@@ -366,8 +405,22 @@ int ESP32MP::SendPacket(int inst, u8* data, int len, u64 timestamp)
         // An association response: the client's AID, for its replies.
         const u16 aid = (f.mpdu[28] | (f.mpdu[29] << 8)) & 0x3FFF;
         std::lock_guard<std::mutex> qlock(QueueLock);
+        auto quick = QuickAssocAt.find(MacKey(f.mpdu + 4));
+        if (quick != QuickAssocAt.end() && std::chrono::steady_clock::now() - quick->second.first < std::chrono::seconds(2))
+        {
+            // melonDS's own answer to an association the bridge has answered already (QuickAssoc): not sent again.
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - quick->second.first).count();
+            const u16 given = quick->second.second;
+            const u16 status = f.mpdu[26] | (f.mpdu[27] << 8);
+            QuickAssocAt.erase(quick);
+            LogLine("melonDS's association response (status %u, AID %u) dropped: answered %.1f ms earlier with AID %u%s", status, aid,
+                    ms, given, (status != 0 || aid != given) ? " -- MISMATCH: the DS and melonDS disagree" : "");
+            if (aid >= 1 && aid <= 15) ClientAid[MacKey(f.mpdu + 4)] = aid;
+            return len;
+        }
         if (aid >= 1 && aid <= 15) ClientAid[MacKey(f.mpdu + 4)] = aid;
     }
+    if ((fc & 0x00FC) == 0x0010) NoteAssociation();
     udsEsp32TxFrame(Esp.get(), 0, f.rate == 0x14 ? 4 : 2, f.mpdu, f.length);
     FramesOut++;
     PcapFrame(f.mpdu, f.length);
@@ -380,6 +433,19 @@ int ESP32MP::RecvPacket(int inst, u8* data, u64* timestamp)
 {
     (void)inst;
     std::lock_guard<std::mutex> lock(QueueLock);
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = HeldAssoc.begin(); it != HeldAssoc.end();)
+    {
+        if (now >= it->second.releaseAt || now - it->second.heldAt > std::chrono::seconds(1))
+        {
+            LogLine("association request released to melonDS after %.1f ms",
+                    std::chrono::duration<double, std::milli>(now - it->second.heldAt).count());
+            Packets.push_front(std::move(it->second.packet));
+            it = HeldAssoc.erase(it);
+        }
+        else
+            ++it;
+    }
     if (Packets.empty()) return 0;
     std::vector<u8> packet = std::move(Packets.front());
     Packets.pop_front();
@@ -394,6 +460,8 @@ int ESP32MP::SendCmd(int inst, u8* data, int len, u64 timestamp)
     (void)timestamp;
     Frame f;
     if (!Ready || !Hosting || !ParseFrame(data, len, f)) return 0;
+    // Opt-in only (MELONDS_NIFI_EARLY_ACK=1): the 14:44 run with it on never got past authentication.
+    const bool earlyAck = EarlyAckOptIn && !AckModeFromEnv && PacingThisHost && f.length >= 28;
     {
         std::lock_guard<std::mutex> qlock(QueueLock);
         for (auto& r : Replies) r.clear();
@@ -402,9 +470,27 @@ int ESP32MP::SendCmd(int inst, u8* data, int len, u64 timestamp)
         CmdSeq = (u16)((f.mpdu[22] | (f.mpdu[23] << 8)) >> 4);
         CmdReported = false;
         CmdSentAt = std::chrono::steady_clock::now();
+        EarlyAckThisCmd = earlyAck;
+    }
+    u8 mode = AckMode;
+    u16 delay = AckDelayUs;
+    if (earlyAck)
+    {
+        // A Download Play host: the ACK right after the reply slots (DownloadPlayAck), as a real station sends it.
+        u16 clients = 0;
+        const u16 mask = f.mpdu[26] | (f.mpdu[27] << 8);
+        for (int b = 1; b < 16; b++) clients += (mask >> b) & 1;
+        mode = UDS_ESP32_NIFI_ACK_FIXED | UDS_ESP32_NIFI_ACK_OPTIMISTIC;
+        if (!AckDelayFromEnv) delay = (u16)((f.mpdu[24] | (f.mpdu[25] << 8)) * (clients ? clients : 1) + 20);
+        if (!LoggedDownloadPlayAck)
+        {
+            LoggedDownloadPlayAck = true;
+            LogLine("Download Play host: each MP ACK %u us after its CMD, every client reported heard (MELONDS_NIFI_ACK sets the mode)",
+                    delay);
+        }
     }
     std::lock_guard<std::mutex> lock(PortLock);
-    udsEsp32NifiCmd(Esp.get(), AckMode, AckDelayUs, AckCount, f.mpdu, f.length);
+    udsEsp32NifiCmd(Esp.get(), mode, delay, AckCount, f.mpdu, f.length);
     CmdsSent++;
     PcapFrame(f.mpdu, f.length);
     return len;
@@ -458,6 +544,22 @@ u16 ESP32MP::RecvReplies(int inst, u8* data, u64 timestamp, u16 aidmask)
         if (reported || std::chrono::steady_clock::now() >= deadline) break;
         std::this_thread::yield();
     }
+    {
+        // An early ACK (EarlyAckThisCmd) goes, and the CMD is reported, before the board has heard the reply: wait a little
+        // longer for one that is on its way (LateReplyGraceUs), as OnRx still takes it.
+        bool wait;
+        {
+            std::lock_guard<std::mutex> qlock(QueueLock);
+            wait = reported && EarlyAckThisCmd && !(ReplyMask & aidmask);
+        }
+        const auto grace = std::chrono::steady_clock::now() + std::chrono::microseconds(LateReplyGraceUs);
+        while (wait && std::chrono::steady_clock::now() < grace)
+        {
+            PollBoard();
+            std::lock_guard<std::mutex> qlock(QueueLock);
+            if (ReplyMask & aidmask) break;
+        }
+    }
     std::lock_guard<std::mutex> qlock(QueueLock);
     if (AwaitingReplies)
     {
@@ -476,6 +578,7 @@ u16 ESP32MP::RecvReplies(int inst, u8* data, u64 timestamp, u16 aidmask)
                 CmdReported ? "" : "  NOT REPORTED");
     }
     AwaitingReplies = false;
+    EarlyAckThisCmd = false;
     u16 got = ReplyMask & aidmask;
     for (int aid = 1; aid < 16; aid++)
     {
@@ -511,6 +614,10 @@ void ESP32MP::OnRx(const UDSEsp32NifiRx* rx)
     if (QuickAuth && Hosting && mpduLength >= 30 && (m[0] & 0xFC) == 0xB0 && MacEqual(m + 4, HostMac) && (m[24] | (m[25] << 8)) == 0 &&
         (m[26] | (m[27] << 8)) == 1)
         QuickAuthenticate(m);
+    // An association request to the emulated host: answered from here at once too (QuickAssoc).
+    if ((QuickAssoc > 0 || (QuickAssoc < 0 && PacingThisHost)) && Hosting && mpduLength >= 24 && (m[0] & 0xFC) == 0x00 &&
+        MacEqual(m + 4, HostMac))
+        QuickAssociate(m);
 
     std::lock_guard<std::mutex> lock(QueueLock);
     if (((m[0] >> 2) & 3) == 2 && MacEqual(m + 16, kMpReply))
@@ -518,7 +625,7 @@ void ESP32MP::OnRx(const UDSEsp32NifiRx* rx)
         // A client's reply to the CMD just sent: only until the board has reported that CMD (a later one came too late for its
         // ACK, which told the DS it was missed, and must not be taken for the next CMD's).
         if (!Hosting || !MacEqual(m + 4, HostMac)) return;
-        if (!AwaitingReplies || CmdReported)
+        if (!AwaitingReplies || (CmdReported && !EarlyAckThisCmd))
         {
             LateReplies++;
             LogLine("late reply from %02X:%02X:%02X:%02X:%02X:%02X (%zu B) after CMD %u's report: dropped", m[10], m[11], m[12], m[13],
@@ -538,6 +645,18 @@ void ESP32MP::OnRx(const UDSEsp32NifiRx* rx)
     if ((fc & 0x00FC) != 0x0080 || MacEqual(m + 10, HostMac)) // other rooms' beacons: in the pcap only
         LogLine("in: fc %04X from %02X:%02X:%02X:%02X:%02X:%02X to %02X:%02X:%02X:%02X:%02X:%02X, %zu B, rssi %d", fc, m[10], m[11],
                 m[12], m[13], m[14], m[15], m[4], m[5], m[6], m[7], m[8], m[9], mpduLength, rx->rssi);
+    const auto authed = QuickAuthAt.find(MacKey(m + 10));
+    if ((fc & 0x00FC) == 0x0000 && MacEqual(m + 4, HostMac) && authed != QuickAuthAt.end() &&
+        std::chrono::steady_clock::now() - authed->second < std::chrono::seconds(2))
+    {
+        // An association request before melonDS has answered this client's authentication: held (see HeldAssoc).
+        HeldFrame& held = HeldAssoc[MacKey(m + 10)];
+        held.heldAt = std::chrono::steady_clock::now();
+        held.releaseAt = std::chrono::steady_clock::time_point::max();
+        held.packet = std::move(packet);
+        LogLine("association request held until melonDS has answered the authentication");
+        return;
+    }
     if (Packets.size() < 256) Packets.push_back(std::move(packet));
 }
 
@@ -570,6 +689,190 @@ void ESP32MP::QuickAuthenticate(const u8* request)
     }
     LogLine("quick authentication: answered %02X:%02X:%02X:%02X:%02X:%02X", request[10], request[11], request[12], request[13],
             request[14], request[15]);
+}
+
+static bool IsDownloadPlayBeacon(const u8* mpdu, int length)
+{
+    // The Nintendo element (DD, 00 09 BF 00) with beacon type 0x0B, multiboot (GBATEK "DS Wifi Nintendo Beacons").
+    int offset = 24 + 12;
+    while (offset + 2 <= length)
+    {
+        const u8 tag = mpdu[offset], len = mpdu[offset + 1];
+        const u8* v = mpdu + offset + 2;
+        if (offset + 2 + len > length) return false;
+        if (tag == 0xDD && len >= 24 && v[0] == 0x00 && v[1] == 0x09 && v[2] == 0xBF && v[3] == 0x00) return v[19] == 0x0B;
+        offset += 2 + len;
+    }
+    return false;
+}
+
+bool ESP32MP::PaceBeacon(const u8* mpdu, int length, u8 rate)
+{
+    // Under PortLock, on the emulator's thread: hands the beacon's content to the bridge's clock (PacerLoop).
+    if (BeaconPace == 0 || length < 36) return false;
+    std::lock_guard<std::mutex> lock(PaceLock);
+    if (BeaconPace < 0 && !PacingThisHost)
+    {
+        if (!IsDownloadPlayBeacon(mpdu, length)) return false;
+        PacingThisHost = true;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!ClockRunning)
+    {
+        // Started from this beacon: its TSF (a TBTT less ~0.9 ms, as melonDS keeps it) and interval.
+        u64 tsf = 0;
+        for (int i = 0; i < 8; i++) tsf |= (u64)mpdu[24 + i] << (8 * i);
+        const u16 tu = mpdu[32] | (mpdu[33] << 8);
+        ClockIntervalUs = (u32)(tu ? tu : 200) * 1024;
+        ClockTsf0 = tsf;
+        ClockStart = now + std::chrono::milliseconds(ClockLeadMs);
+        ClockSlot = 0;
+        ClockRunning = true;
+        BeaconQueue.clear();
+        LogLine("bridge beacon clock: started, every %u TU, for this Download Play host (MELONDS_NIFI_BEACON_PACE=0 turns it off)", tu);
+    }
+    LatestBeaconAt = now;
+    BeaconsFromMelonDS++;
+    if (BeaconQueue.size() >= 2) BeaconQueue.pop_front();
+    BeaconQueue.push_back({rate, std::vector<u8>(mpdu, mpdu + length)});
+    PaceCv.notify_one();
+    return true;
+}
+
+void ESP32MP::PacerLoop()
+{
+    // One beacon per interval on the bridge's clock: a timed wait to 2 ms before the slot (Windows' timers are coarse), then a
+    // yield loop. The next queued content from melonDS, else the last again; its TSF set to the slot's.
+    std::unique_lock<std::mutex> lock(PaceLock);
+    while (Running)
+    {
+        if (!ClockRunning)
+        {
+            PaceCv.wait_for(lock, std::chrono::milliseconds(50));
+            continue;
+        }
+        const auto due = ClockStart + std::chrono::microseconds((u64)ClockIntervalUs * ClockSlot);
+        const auto now = std::chrono::steady_clock::now();
+        if (now + std::chrono::milliseconds(2) < due)
+        {
+            PaceCv.wait_until(lock, due - std::chrono::milliseconds(2));
+            continue;
+        }
+        if (now < due)
+        {
+            lock.unlock();
+            while (std::chrono::steady_clock::now() < due) std::this_thread::yield();
+            lock.lock();
+            continue;
+        }
+        if (now - LatestBeaconAt > std::chrono::seconds(2))
+        {
+            // melonDS stopped beaconing (its host closed, or went to another channel for good): so does the clock.
+            ClockRunning = false;
+            BeaconQueue.clear();
+            LastSentBeacon.mpdu.clear();
+            LogLine("bridge beacon clock: stopped, no beacon from melonDS for 2 s");
+            continue;
+        }
+        if (AssocQuietOptIn && now - LastAssocAt < std::chrono::milliseconds(AssocQuietMs))
+        {
+            // Just after an association response: this slot goes without a beacon (see AssocQuietMs).
+            ClockSlot++;
+            BeaconsSkipped++;
+            LogLine("bridge beacon clock: slot skipped, %.1f ms after an association response",
+                    std::chrono::duration<double, std::milli>(now - LastAssocAt).count());
+            continue;
+        }
+        if (now - due > std::chrono::microseconds(ClockIntervalUs / 2))
+        {
+            // This thread was held up past half an interval: skip to the next slot rather than send late ones in a burst.
+            const u64 behind = (u64)std::chrono::duration_cast<std::chrono::microseconds>(now - due).count() / ClockIntervalUs + 1;
+            ClockSlot += behind;
+            LogLine("bridge beacon clock: %llu slot(s) missed", (unsigned long long)behind);
+            continue;
+        }
+        BeaconContent beacon;
+        if (!BeaconQueue.empty())
+        {
+            beacon = std::move(BeaconQueue.front());
+            BeaconQueue.pop_front();
+            LastSentBeacon = beacon;
+        }
+        else
+        {
+            beacon = LastSentBeacon;
+            BeaconRepeats++;
+        }
+        const u64 tsf = ClockTsf0 + (u64)ClockIntervalUs * ClockSlot;
+        ClockSlot++;
+        ClockTicks++;
+        lock.unlock();
+        if (beacon.mpdu.size() >= 36)
+        {
+            for (int i = 0; i < 8; i++) beacon.mpdu[24 + i] = (u8)(tsf >> (8 * i));
+            {
+                std::lock_guard<std::mutex> port(PortLock);
+                if (Esp && Ready) udsEsp32TxFrame(Esp.get(), 0, beacon.rate, beacon.mpdu.data(), (int)beacon.mpdu.size());
+            }
+            PcapFrame(beacon.mpdu.data(), beacon.mpdu.size()); // the pcap has the send time and the sent TSF
+        }
+        lock.lock();
+    }
+}
+
+void ESP32MP::NoteAssociation()
+{
+    std::lock_guard<std::mutex> lock(PaceLock);
+    LastAssocAt = std::chrono::steady_clock::now();
+}
+
+void ESP32MP::QuickAssociate(const u8* request)
+{
+    // What a DS host answers (a retail Download Station's in timed2.wmbcap, and melonDS's own): capability 0x0021, status 0,
+    // the client's AID with the top two bits set, and the 1 and 2 Mbps rates. From the host's address, at 2 Mbps, as melonDS's.
+    // The AID: the one this client has already, else the lowest free one.
+    u16 aid = 0;
+    {
+        std::lock_guard<std::mutex> lock(QueueLock);
+        auto known = ClientAid.find(MacKey(request + 10));
+        if (known != ClientAid.end())
+            aid = known->second;
+        else
+            for (u16 a = 1; a <= 15 && !aid; a++)
+            {
+                bool used = false;
+                for (const auto& c : ClientAid) used |= c.second == a;
+                if (!used) aid = a;
+            }
+    }
+    if (!aid) return; // full: melonDS answers
+    u8 frame[34] = {};
+    frame[0] = 0x10; // association response
+    std::memcpy(frame + 4, request + 10, 6);
+    std::memcpy(frame + 10, HostMac, 6);
+    std::memcpy(frame + 16, HostMac, 6);
+    const u16 sc = (u16)((MgmtSeq++ & 0x0FFF) << 4);
+    frame[22] = (u8)sc;
+    frame[23] = (u8)(sc >> 8);
+    frame[24] = 0x21; // capability: ESS, short preamble
+    frame[28] = (u8)aid;
+    frame[29] = 0xC0;
+    frame[30] = 0x01; // supported rates: 1 and 2 Mbps (basic)
+    frame[31] = 0x02;
+    frame[32] = 0x82;
+    frame[33] = 0x84;
+    NoteAssociation();
+    udsEsp32TxFrame(Esp.get(), 0, 4, frame, sizeof(frame));
+    PcapFrame(frame, sizeof(frame));
+    // Sent once, as in the runs whose first join started (14:48, 16:55). Resending it (+4 and +16 ms, 17:32-17:42) gained
+    // nothing; the joins were failing on the ACK count.
+    {
+        std::lock_guard<std::mutex> lock(QueueLock);
+        QuickAssocAt[MacKey(request + 10)] = {std::chrono::steady_clock::now(), aid};
+        ClientAid[MacKey(request + 10)] = aid;
+    }
+    LogLine("quick association: answered %02X:%02X:%02X:%02X:%02X:%02X with AID %u", request[10], request[11], request[12],
+            request[13], request[14], request[15], aid);
 }
 
 void ESP32MP::OnTx(const UDSEsp32NifiTx* tx)

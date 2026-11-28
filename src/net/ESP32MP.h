@@ -21,6 +21,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <deque>
 #include <map>
@@ -141,6 +142,18 @@ private:
 
     u8 AckMode;
     u16 AckDelayUs = 150;
+    // A Download Play host's ACKs with MELONDS_NIFI_EARLY_ACK=1 (and MELONDS_NIFI_ACK unset): FIXED | OPTIMISTIC, sent the
+    // CMD's reply time (its first u16, per client) + 20 us after the CMD's transmit-done (or MELONDS_NIFI_ACK_DELAY). The
+    // REPLY mode waits until the board
+    // has heard the reply, a few hundred us after it ends, and the downloaded HaxxStation client resent its "demomenu" request
+    // in every reply for 45 s, never moving on, while a real station's client sent it once (2026-11-28): it took those ACKs
+    // for missing. The cost: a reply the board missed is still reported heard to the DS (melonDS still learns the truth).
+    bool AckModeFromEnv = false, AckDelayFromEnv = false, LoggedDownloadPlayAck = false;
+    // This CMD's ACK is an early one: its report comes before the board has heard the reply, so RecvReplies waits up to
+    // LateReplyGraceUs more for it, and OnRx takes it until RecvReplies returns (under QueueLock).
+    bool EarlyAckThisCmd = false;
+    bool EarlyAckOptIn = false, AssocQuietOptIn = false; // MELONDS_NIFI_EARLY_ACK / MELONDS_NIFI_ASSOC_QUIET, both off by default
+    static constexpr int LateReplyGraceUs = 2000;
     // The MP ACK's count: the time until the next CMD or beacon, in 10 us, for which a client sleeps. melonDS's own (a real
     // host's ~14 ms) had the retail DS asleep for most of the CMDs melonDS sends in bursts, a few ms apart; a short fixed one
     // keeps it awake, as pictochat-host's 0x54 does. MELONDS_NIFI_ACK_COUNT: a number, or "melonds" for melonDS's own.
@@ -151,6 +164,58 @@ private:
     // goes to melonDS; its late answer to a client answered here is dropped.
     bool QuickAuth = true;
     std::map<u64, std::chrono::steady_clock::time_point> QuickAuthAt;
+    // A quick-authenticated client's association request, held back from melonDS until melonDS has given its own
+    // authentication answer: arriving first, it is a class 2 frame from a client melonDS hasn't authenticated, and melonDS
+    // deauthenticates the DS (reason 6). Released a few ms after that answer, or after a second without one.
+    struct HeldFrame
+    {
+        std::chrono::steady_clock::time_point heldAt, releaseAt;
+        std::vector<u8> packet;
+    };
+    std::map<u64, HeldFrame> HeldAssoc;
+    // The bridge's beacon clock (MELONDS_NIFI_BEACON_PACE: 1 always, 0 never; unset: Download Play beacons only). A joined
+    // Download Play client sleeps until the next beacon its TSF predicts. melonDS's beacons carry a steady 205 TU of TSF
+    // apart, but reach the air when the emulation gets to them: 200/215 ms apart in turn at full speed, and 273-390 ms apart
+    // once a client joins, as each CMD holds the emulation until the board reports it (melonDS ran at 54-78%). The client
+    // then lost the host (2026-11-28). So the bridge sends a beacon every interval on its own clock, with a TSF that
+    // advances with it; melonDS's beacons only supply the content, queued (at most 2) so no advert snippet is skipped, the
+    // last one repeated while melonDS is behind. A Platinum client, awake throughout, was fine with melonDS's own timing, and
+    // a Union Room host hops channels, so other hosts keep it.
+    int BeaconPace = -1;
+    std::atomic<bool> PacingThisHost{false}; // this host's beacons are Download Play ones (set under PaceLock, read anywhere)
+    bool ClockRunning = false;
+    std::chrono::steady_clock::time_point ClockStart, LatestBeaconAt;
+    u64 ClockTsf0 = 0;
+    u32 ClockIntervalUs = 0;
+    u64 ClockSlot = 0, ClockTicks = 0;
+    unsigned BeaconsFromMelonDS = 0, BeaconRepeats = 0, BeaconsSkipped = 0;
+    // No beacon on the clock in the AssocQuietMs after an association response: both first tries that failed on 2026-11-28
+    // had a beacon go out 5 and 27 ms after it, before the DS's first reply; none of the three that worked did.
+    std::chrono::steady_clock::time_point LastAssocAt;
+    static constexpr int AssocQuietMs = 100;
+    void NoteAssociation(); // takes PaceLock (callers may hold PortLock, never PaceLock)
+    static constexpr int ClockLeadMs = 5;
+    struct BeaconContent
+    {
+        u8 rate;
+        std::vector<u8> mpdu;
+    };
+    std::deque<BeaconContent> BeaconQueue;
+    BeaconContent LastSentBeacon;
+    std::mutex PaceLock;
+    std::condition_variable PaceCv;
+    std::thread Pacer;
+    void PacerLoop();
+    bool PaceBeacon(const u8* mpdu, int length, u8 rate); // false: not on the clock, send it now
+    // Association answered by the bridge at once too (MELONDS_NIFI_QUICK_ASSOC: 1 every host, 0 never; unset: Download Play
+    // hosts). A Download Station in melonDS answers in 105-165 ms (a retail one in under 1 ms). With the beacons fixed, the
+    // DS Download Play client joined after 137 and 160 ms answers but not after 165, and the downloaded HaxxStation client
+    // after none (105, 138 ms): each then answered no CMD (2026-11-28). (Tried once before, at 0.2 ms, while the beacons still
+    // lost the client, so that test showed nothing.) Platinum answers in 5 ms. The request still goes to melonDS; its late
+    // answer is dropped. Per client: when it was answered, and the AID it was given.
+    int QuickAssoc = -1;
+    std::map<u64, std::pair<std::chrono::steady_clock::time_point, u16>> QuickAssocAt;
+    void QuickAssociate(const u8* request);
     u16 MgmtSeq = 0;
     void QuickAuthenticate(const u8* request);
     int ReplyTimeoutMs = 30;
