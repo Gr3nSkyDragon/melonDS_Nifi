@@ -1,5 +1,6 @@
 @echo off
-rem Builds a melonDS_Nifi release into release\melonDS_Nifi, and zips it next to that folder:
+rem Builds a melonDS_Nifi release into build\release-nifi\package, and zips it into release\. Nothing else in release\ is touched,
+rem so a copy of melonDS run from release\melonDS_Nifi keeps its settings, saves and logs:
 rem   melonDS.exe with the Qt, SDL and other MSYS2 DLLs it needs beside it (windeployqt6, then every other DLL it imports),
 rem   firmware\esp32-uds-bridge-<ver>-uds-esp32s3.bin, the ESP32-S3 board's firmware (the uds line, the one with the DS side),
 rem   firmware\uds-esp32-setup.exe, the flasher, which picks that image up from beside itself.
@@ -22,7 +23,7 @@ if not defined IDF_PYTHON set "IDF_PYTHON=%LOCALAPPDATA%\Programs\Python\Python3
 set "ROOT=%~dp0"
 set "ROOT=%ROOT:~0,-1%"
 set "BUILD=%ROOT%\build\release-nifi"
-set "OUT=%ROOT%\release\melonDS_Nifi"
+set "OUT=%BUILD%\package"
 set "UCRT=%MSYS2%\ucrt64\bin"
 set "WITH_FW=1"
 if /i "%~1"=="nofw" set "WITH_FW=0"
@@ -35,6 +36,7 @@ if not exist "%UCRT%\gcc.exe" (
 echo == Cleaning %OUT%
 if exist "%OUT%" rmdir /s /q "%OUT%"
 mkdir "%OUT%" || exit /b 1
+if not exist "%ROOT%\release" mkdir "%ROOT%\release"
 
 if "%WITH_FW%"=="1" (
     if not exist "%VC_ADAPTER%\firmware\esp32-uds-bridge\package-release-bin.ps1" (
