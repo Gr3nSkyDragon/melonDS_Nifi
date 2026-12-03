@@ -37,6 +37,7 @@
 struct UDSEsp32;
 struct UDSEsp32NifiRx;
 struct UDSEsp32NifiTx;
+struct UDSEsp32NifiBeacon;
 
 namespace melonDS
 {
@@ -89,6 +90,8 @@ public:
     void OnRx(const UDSEsp32NifiRx* rx);
     void OnTx(const UDSEsp32NifiTx* tx);
     void OnStatus(u8 type, s32 result);
+    void OnBoardLog(const char* text, size_t length); // the board's own log lines, into the nifi log
+    void OnBeacon(const UDSEsp32NifiBeacon* beacon);  // a beacon the board sent in TSF mode
     // Whether the DS acknowledged a unicast management frame (an authentication or association response) the board sent.
     void OnTxDone(bool acked, const u8* frame, size_t copied);
 
@@ -97,7 +100,7 @@ private:
     void Close();
     void ReaderLoop();
     void PollBoard();
-    void StartHost(u8 channel, const u8* mac, u16 beaconTu);
+    void StartHost(u8 channel, const u8* mac, u16 beaconTu, bool tsf = false);
 
     // Session logs, in MELONDS_NIFI_LOG_DIR (default nifi-logs, next to where melonDS was started): nifi-<time>.log (a line per
     // CMD, the frames other than CMDs and replies, refusals, late replies, the status lines) and nifi-<time>.pcap (802.11, every
@@ -139,6 +142,21 @@ private:
     u16 BeaconTu = 0;
     std::vector<u8> LastBeacon;
     std::chrono::steady_clock::time_point LastBeaconAt; // for the log's beacon bursts
+    // TSF mode (firmware with UDS_ESP32_FEATURE_NIFI_TSF): the board sends the beacons itself, just after its radio's own TSF
+    // reaches each multiple of the beacon interval. The radio writes that TSF into every beacon whatever melonDS put there, and
+    // a DS times its wake-ups from it, so beacons sent on melonDS's schedule came where the DS was not listening. melonDS's
+    // beacons are the board's template, taken away when melonDS changes channel or stops beaconing (a board left beaconing on
+    // its own advertised the room while melonDS was elsewhere). MELONDS_NIFI_TSF: -1 (the default) the Gen 5 games' hosts
+    // (GGID 0x1380) only, 1 every host but Download Play's, 0 off. MELONDS_NIFI_TSF_CMD=1: each CMD also waits on the board
+    // for its vblank (600 us past it). MELONDS_NIFI_TSF_COUNTER: which of the radio's counters. All under PortLock.
+    int TsfSetting = -1;
+    bool TsfCmd = false;
+    u8 TsfCounter = 0;
+    std::atomic<bool> TsfHost{false}; // this host's beacons are the board's
+    std::vector<u8> TsfTemplate;      // what the board is sending; empty: nothing
+    u32 TsfBeacons = 0;
+    bool WantsTsf(const u8* mpdu, int length) const;
+    void ClearTsfTemplate(const char* why);
 
     u8 AckMode;
     u16 AckDelayUs = 150;
@@ -153,6 +171,81 @@ private:
     // LateReplyGraceUs more for it, and OnRx takes it until RecvReplies returns (under QueueLock).
     bool EarlyAckThisCmd = false;
     bool EarlyAckOptIn = false, AssocQuietOptIn = false; // MELONDS_NIFI_EARLY_ACK / MELONDS_NIFI_ASSOC_QUIET, both off by default
+    // The board's radio as a host (MELONDS_NIFI_LONG_PREAMBLE, MELONDS_NIFI_11B, MELONDS_NIFI_TX_POWER in dBm): all off by default,
+    // which sends the board the same start command as before.
+    u8 RadioOptions = 0, MaxTxPower = 0;
+    // MELONDS_NIFI_CHANNEL (1-13): the board hosts on this channel whatever melonDS picks (its emulated scan hears no traffic, so it
+    // takes channel 1). Beacons and probe responses say this channel; frames from the air reach melonDS as on its own. 0 = melonDS's.
+    u8 ChannelOverride = 0;
+    // MELONDS_NIFI_CMD_GAP (us, 0 = off): a CMD goes no sooner than this after the previous one. The 18:56 run on channel 13: in the
+    // Download Station a retail DS answered 3% of CMDs sent under 3.25 ms after the previous one and 85-97% of those 3.5 ms or more
+    // after, and melonDS's station sends its next CMD as soon as a reply is in.
+    int CmdGapUs = 0;
+    // MELONDS_NIFI_REPLY_TIME (us, 0 = off): a CMD's reply time (its body's first u16) raised to at least this on the air. A retail
+    // DS fits its reply into CMD duration - 10 us when the duration field arrives (502 us with the real host's 0x0200), but into the
+    // reply time alone with the board's CMDs, whose duration the radio overwrites: 262 us in the Download Station, 6 us to spare.
+    int ReplyTimeUs = 0;
+    // The Download Station's own settings (MELONDS_NIFI_STAGE2_EARLY_ACK, MELONDS_NIFI_STAGE2_ACK_DELAY in us, -1 = the early ACK's
+    // own delay): both stages come from the same station, with the same beacons and CMDs, so the stage is told by the client. A
+    // client whose previous session got at least kDownloadReplies replies (a Download Play download) and that joins again within
+    // kStage2Window is in the Download Station. Under QueueLock.
+    static constexpr u32 kDownloadReplies = 1000;
+    static constexpr int kStage2WindowS = 600;
+    bool Stage2EarlyAck = false;
+    bool Stage2AckWithCmd = false; // MELONDS_NIFI_STAGE2_ACK_WITH_CMD: the Download Station's ACK queued with its CMD
+    // MELONDS_NIFI_PPDU_VARIANT (1-7, the board's ppdu_hook.c change, sent with NIFI_HOST) and MELONDS_NIFI_STAGE2_PPDU=1 (the
+    // Download Station's CMDs get it): the CMD duration experiment.
+    int PpduVariant = 0;
+    std::map<u16, u32> ReplyDurations;
+    // melonDS's own MP ACKs (not sent; the board sends its own): how many said a client failed, i.e. melonDS's host did not take
+    // the reply the bridge handed it. Reset with each status line.
+    u32 MelonAcks = 0, MelonAcksFailed = 0;
+    u16 MelonFailMasks = 0; // the replies' duration fields since the last status line (under QueueLock)
+    bool Stage2Ppdu = false;
+    int Stage2AckDelayUs = -1;
+    int Stage2ReplyTimeUs = -1;
+    // MELONDS_NIFI_STAGE2_CMD_DURATION: the Download Station CMDs' duration field on the air (-1 = melonDS's 0x0200). A probe: a
+    // DS sizes its reply's duration from the CMD's (CMD duration - 10 - reply airtime) when it gets one, else from the reply time.
+    int Stage2CmdDuration = -1;
+    // MELONDS_NIFI_STAGE2_ACK_COUNT: the Download Station's own MP ACK count (10 us units), -1 = the same as Download Play's. A
+    // test of whether the DS reads our ACKs at all: a count of 0x0FA0 (40 ms) should quiet a DS that does.
+    int Stage2AckCount = -1;
+    // MELONDS_NIFI_STAGE2_VTSF: in Download Station sessions, the clock's beacons get a vtsf (the Nintendo element's last-vblank
+    // TSF, 64 us units) on the clock's TSF: as far before the beacon as melonDS's own vtsf was before melonDS's own TSF. Without it,
+    // the 23:30 run's TSF - vtsf was 0.6-1.3 s and drifting (a retail host's: 13-30 ms), as the clock rewrites only the TSF.
+    bool Stage2Vtsf = false;
+    // MELONDS_NIFI_STAGE2_REPLY_GAP (us, 0 = off): in Download Station sessions a CMD goes no sooner than this after the last reply
+    // came in. 19:02 and 23:45 runs: after an answered CMD the DS answered 2-25% of CMDs 0.5-2 ms after its reply, ~78% at
+    // 3.5 ms, 85-95% at 4 ms and all at 4.5 ms+, and melonDS's station sends the next CMD as soon as the reply is in.
+    int Stage2ReplyGapUs = 0;
+    std::chrono::steady_clock::time_point LastReplyAt{}; // under QueueLock
+    u32 Stage2Held = 0;
+    double Stage2HeldMs = 0;
+    std::atomic<bool> Stage2Now{false}; // Stage2Session, for the pacer thread
+    u32 VtsfFixed = 0; // MELONDS_NIFI_STAGE2_REPLY_TIME: the Download Station's own ReplyTimeUs (0 = none), -1 = the same
+    std::map<u64, u32> SessionReplies;
+    std::map<u64, std::chrono::steady_clock::time_point> Downloaded;
+    bool Stage2Session = false;
+    bool LoggedStage2Ack = false;
+    void ClientJoined(u64 client, const u8* mac);
+    // MELONDS_NIFI_STAGE2_DECOY: in a Download Station session, from the client's first reply on, the board's host mode runs with
+    // UDS_ESP32_NIFI_HOST_DECOY, so its radio sends no 802.11 ACKs for frames to the host's address (the DS's MP replies; a retail
+    // host sends none, timed2.wmbcap). Joins need those ACKs (22:53 run: the DS resent every authentication and gave up), so a
+    // client's authentication, deauthentication or disassociation puts the plain host mode back first. Download Play: untouched.
+    bool Stage2Decoy = false;
+    bool DecoyPending = false; // set under QueueLock by the first Download Station reply; acted on in OnRx under PortLock
+    // MELONDS_NIFI_STAGE2_NO_11B: the same switch (first Download Station reply -> restart, any join or leave -> back), to the radio
+    // without 802.11b (UDS_NIFI_RADIO_NO_11B), for its shorter interframe gap. 18:03 run: our ACK never starts sooner than 45 us
+    // after the DS's reply (a retail host's: 28 us).
+    bool Stage2No11b = false;
+    bool Stage2Switched = false;
+    u8 BaseRadioOptions = 0;
+    u8 HostFlags = 0; // NIFI_HOST's flags for this host: 0, or UDS_ESP32_NIFI_HOST_DECOY once switched
+    bool LoggedReplyTime = false;
+    std::chrono::steady_clock::time_point LastCmdOut{};
+    u32 CmdsHeld = 0;
+    double CmdHeldMsTotal = 0;
+    u8 AirChannel(u8 emulated) const { return ChannelOverride ? ChannelOverride : emulated; }
     static constexpr int LateReplyGraceUs = 2000;
     // The MP ACK's count: the time until the next CMD or beacon, in 10 us, for which a client sleeps. melonDS's own (a real
     // host's ~14 ms) had the retail DS asleep for most of the CMDs melonDS sends in bursts, a few ms apart; a short fixed one

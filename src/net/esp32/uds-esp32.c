@@ -319,6 +319,21 @@ static void _dispatch(struct UDSEsp32* esp, const struct UDSEsp32Frame* frame) {
 			esp->handlers.nifiTx(esp->handlers.context, &tx);
 		}
 		break;
+	case UDS_ESP32_EVT_NIFI_BEACON:
+		if (frame->length >= 40 && esp->handlers.nifiBeacon) {
+			struct UDSEsp32NifiBeacon beacon;
+			beacon.seq = (uint16_t) (p[0] | (p[1] << 8));
+			beacon.counter = p[2];
+			beacon.flags = p[3];
+			beacon.tsf = _le32(&p[4]) | ((uint64_t) _le32(&p[8]) << 32);
+			beacon.target = _le32(&p[12]) | ((uint64_t) _le32(&p[16]) << 32);
+			beacon.espUs = _le32(&p[20]);
+			for (int i = 0; i < 4; ++i) {
+				beacon.counters[i] = _le32(&p[24 + 4 * i]);
+			}
+			esp->handlers.nifiBeacon(esp->handlers.context, &beacon);
+		}
+		break;
 	case UDS_ESP32_EVT_LOG:
 		++esp->logFrames;
 		if (esp->handlers.log) {
@@ -419,14 +434,38 @@ bool udsEsp32HasNifi(const struct UDSEsp32* esp) {
 	return esp->info.valid && (esp->info.features & UDS_ESP32_FEATURE_NIFI);
 }
 
-bool udsEsp32NifiHost(struct UDSEsp32* esp, uint8_t channel, uint8_t flags, const uint8_t mac[6], uint16_t beaconTu) {
-	uint8_t payload[10];
+bool udsEsp32NifiHost(struct UDSEsp32* esp, uint8_t channel, uint8_t flags, const uint8_t mac[6], uint16_t beaconTu,
+                      uint8_t radio, uint8_t maxTxPower) {
+	uint8_t payload[12];
 	payload[0] = channel;
 	payload[1] = flags;
 	memcpy(&payload[2], mac, 6);
 	payload[8] = (uint8_t) beaconTu;
 	payload[9] = (uint8_t) (beaconTu >> 8);
+	payload[10] = radio;
+	payload[11] = maxTxPower;
+	/* The two radio bytes only when asked for: older firmware takes exactly 10. */
+	return _send(esp, UDS_ESP32_CMD_NIFI_HOST, 0, payload, (radio || maxTxPower) ? 12 : 10);
+}
+
+bool udsEsp32NifiHostTsf(struct UDSEsp32* esp, uint8_t channel, uint8_t flags, const uint8_t mac[6], uint16_t beaconTu,
+                         uint8_t radio, uint8_t maxTxPower, uint8_t counter, uint16_t cmdOffsetUs) {
+	uint8_t payload[15];
+	payload[0] = channel;
+	payload[1] = flags;
+	memcpy(&payload[2], mac, 6);
+	payload[8] = (uint8_t) beaconTu;
+	payload[9] = (uint8_t) (beaconTu >> 8);
+	payload[10] = radio;
+	payload[11] = maxTxPower;
+	payload[12] = (uint8_t) (0x01 | ((counter & 3) << 1)); /* UDS_NIFI_BEACON_TSF, and the counter */
+	payload[13] = (uint8_t) cmdOffsetUs;
+	payload[14] = (uint8_t) (cmdOffsetUs >> 8);
 	return _send(esp, UDS_ESP32_CMD_NIFI_HOST, 0, payload, sizeof(payload));
+}
+
+bool udsEsp32HasNifiTsf(const struct UDSEsp32* esp) {
+	return esp->info.valid && (esp->info.features & UDS_ESP32_FEATURE_NIFI_TSF);
 }
 
 bool udsEsp32NifiPoll(struct UDSEsp32* esp, const struct UDSEsp32NifiPoll* poll, const uint8_t* body, size_t length) {

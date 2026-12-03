@@ -77,6 +77,7 @@ enum UDSEsp32Event {
 	UDS_ESP32_EVT_GB_PICO = 0x93, // a Pico frame to the Pico: the board drives the clock
 	UDS_ESP32_EVT_NIFI_RX = 0xA0,
 	UDS_ESP32_EVT_NIFI_TX = 0xA1, // a CMD or MP ACK the board sent in NIFI_POLL
+	UDS_ESP32_EVT_NIFI_BEACON = 0xA5, // a beacon the board sent in TSF mode (udsEsp32NifiHostTsf)
 };
 
 #define UDS_ESP32_KEY_SLOT_DATA 0x2D // the 3DS UDS data key the board's wrapper needs
@@ -101,6 +102,8 @@ enum {
 	UDS_ESP32_NIFI_ACK_FIXED = 1, // the ACK a set delay after the CMD's transmit-done
 	UDS_ESP32_NIFI_ACK_REPLY = 2, // as soon as a reply is heard, or after the delay without one
 	UDS_ESP32_NIFI_ACK_OPTIMISTIC = 0x80, // with FIXED or REPLY: the ACK reports every client heard
+	UDS_ESP32_NIFI_ACK_AT_VBLANK = 0x10, // NIFI_CMD in TSF mode: held on the board until its next vblank's CMD point
+	UDS_ESP32_NIFI_ACK_WITH_CMD = 0x40, // NIFI_CMD: the ACK handed to the radio right after the CMD (firmware with it only)
 	UDS_ESP32_NIFI_TX_CMD = 1,
 	UDS_ESP32_NIFI_TX_ACK = 2,
 	UDS_ESP32_NIFI_RX_TRUNCATED = 0x01,
@@ -151,6 +154,7 @@ enum {
 	UDS_ESP32_FEATURE_PICO_UART = 0x02, // a GB-Link wired to the board's UART
 	UDS_ESP32_FEATURE_NO_SWITCH = 0x04, // 2.1 on: no Switch side (the uds line; aio images from before its GBA side), so HELLO never restarts the board
 	UDS_ESP32_FEATURE_NIFI = 0x08, // NIFI_START / NIFI_RX: the Nintendo DS capture
+	UDS_ESP32_FEATURE_NIFI_TSF = 0x40, // NIFI_HOST's TSF mode: the board times the beacons on its radio's own clock
 	UDS_ESP32_FEATURE_NIFI_HOST = 0x10, // NIFI_HOST / NIFI_POLL / NIFI_TX: the board as a DS host
 };
 
@@ -180,6 +184,16 @@ struct UDSEsp32NifiTx {
 	uint32_t queuedUs, doneUs; // handed to the driver; its transmit-done callback (0: none within 3 ms)
 	uint32_t replyUs; // the capture callback of the first reply heard after the CMD (0: none before the ACK went)
 	uint16_t clientFail; // the ACK's bitmask of clients that did not reply
+};
+
+// A beacon the board sent in TSF mode: tsf is its radio's TSF counter just before, target the TBTT it was meant for.
+struct UDSEsp32NifiBeacon {
+	uint16_t seq;
+	uint8_t counter; // which of the radio's four TSF counters
+	uint8_t flags; // bit 1: a slot was skipped before it
+	uint64_t tsf, target;
+	uint32_t espUs;
+	uint32_t counters[4]; // the low words of all four
 };
 
 struct UDSEsp32NifiRx {
@@ -215,6 +229,8 @@ struct UDSEsp32Handlers {
 	void (*nifiRx)(void* context, const struct UDSEsp32NifiRx* rx);
 	// Firmware with UDS_ESP32_FEATURE_NIFI_HOST, while udsEsp32NifiPoll polls.
 	void (*nifiTx)(void* context, const struct UDSEsp32NifiTx* tx);
+	// Firmware with UDS_ESP32_FEATURE_NIFI_TSF, after udsEsp32NifiHostTsf.
+	void (*nifiBeacon)(void* context, const struct UDSEsp32NifiBeacon* beacon);
 };
 
 struct Esp32Serial;
@@ -263,7 +279,12 @@ bool udsEsp32HasNifi(const struct UDSEsp32* esp);
 // Firmware with UDS_ESP32_FEATURE_NIFI_HOST: NiFi mode (the capture goes on) owning `mac`, sending udsEsp32SetBeacon's template every
 // `beaconTu` at 2 Mbps, short preamble (TxFrame at rate 4 is short-preamble 2 Mbps too). `flags`: UDS_ESP32_NIFI_START_* and
 // UDS_ESP32_NIFI_HOST_DECOY. The board answers with a Status.
-bool udsEsp32NifiHost(struct UDSEsp32* esp, uint8_t channel, uint8_t flags, const uint8_t mac[6], uint16_t beaconTu);
+/* radio: UDS_ESP32_NIFI_RADIO_*; maxTxPower in 0.25 dBm units, 0 = the chip's maximum. Both 0: the 10-byte command older firmware
+ * takes; anything else needs firmware with the radio options. */
+#define UDS_ESP32_NIFI_RADIO_LONG_PREAMBLE 0x01
+#define UDS_ESP32_NIFI_RADIO_11B_ONLY 0x02
+bool udsEsp32NifiHost(struct UDSEsp32* esp, uint8_t channel, uint8_t flags, const uint8_t mac[6], uint16_t beaconTu,
+                      uint8_t radio, uint8_t maxTxPower);
 // The board polls: a CMD every intervalUs (body: replyTimeUs, clientMask, payload), then its MP ACK (ackCount, the missed clients)
 // as ackMode says. intervalUs 0 stops. The board answers with a Status, and reports each CMD and ACK to nifiTx.
 struct UDSEsp32NifiPoll {
@@ -277,6 +298,13 @@ bool udsEsp32NifiPoll(struct UDSEsp32* esp, const struct UDSEsp32NifiPoll* poll,
 // `ackCount`). No Status unless it is refused; nifiTx reports both frames.
 bool udsEsp32NifiCmd(struct UDSEsp32* esp, uint8_t ackMode, uint16_t ackDelayUs, uint16_t ackCount, const uint8_t* mpdu, size_t length);
 bool udsEsp32HasNifiHost(const struct UDSEsp32* esp);
+// Firmware with UDS_ESP32_FEATURE_NIFI_TSF: udsEsp32NifiHost with the beacons (udsEsp32SetBeacon's template, none while it is
+// empty) sent by the board just after its radio's own TSF reaches each multiple of the interval. The radio writes that TSF
+// into every beacon it sends, and a DS times its wake-ups from it. `counter`: which TSF counter (0-3). `cmdOffsetUs`: where
+// past a vblank a CMD with UDS_ESP32_NIFI_ACK_AT_VBLANK goes (0: 600).
+bool udsEsp32NifiHostTsf(struct UDSEsp32* esp, uint8_t channel, uint8_t flags, const uint8_t mac[6], uint16_t beaconTu,
+                         uint8_t radio, uint8_t maxTxPower, uint8_t counter, uint16_t cmdOffsetUs);
+bool udsEsp32HasNifiTsf(const struct UDSEsp32* esp);
 bool udsEsp32SendHello(struct UDSEsp32* esp); // one Hello; the answer arrives through udsEsp32Poll (info.valid)
 bool udsEsp32Stop(struct UDSEsp32* esp);
 bool udsEsp32SetChannel(struct UDSEsp32* esp, uint8_t channel);

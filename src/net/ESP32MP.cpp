@@ -19,6 +19,7 @@
 #include "ESP32MP.h"
 
 #include <cstdarg>
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -58,6 +59,7 @@ int EnvInt(const char* name, int fallback)
 
 void RxTrampoline(void* context, const UDSEsp32NifiRx* rx) { static_cast<ESP32MP*>(context)->OnRx(rx); }
 void TxTrampoline(void* context, const UDSEsp32NifiTx* tx) { static_cast<ESP32MP*>(context)->OnTx(tx); }
+void BeaconTrampoline(void* context, const UDSEsp32NifiBeacon* beacon) { static_cast<ESP32MP*>(context)->OnBeacon(beacon); }
 void StatusTrampoline(void* context, uint8_t type, int32_t result) { static_cast<ESP32MP*>(context)->OnStatus(type, result); }
 void TxDoneTrampoline(void* context, bool acked, const uint8_t* frame, size_t copied, size_t length)
 {
@@ -66,8 +68,8 @@ void TxDoneTrampoline(void* context, bool acked, const uint8_t* frame, size_t co
 }
 void LogTrampoline(void* context, const char* text, size_t length)
 {
-    (void)context;
     Log(LogLevel::Debug, "esp32: %.*s\n", (int)length, text);
+    if (context) static_cast<ESP32MP*>(context)->OnBoardLog(text, length);
 }
 
 // A melonDS frame: 12-byte header (rate at 8, channel at 9, frame length at 10), then the MPDU and its FCS.
@@ -114,8 +116,37 @@ ESP32MP::ESP32MP() noexcept
     QuickAuth = EnvInt("MELONDS_NIFI_QUICK_AUTH", 1) != 0;
     QuickAssoc = EnvInt("MELONDS_NIFI_QUICK_ASSOC", -1);
     BeaconPace = EnvInt("MELONDS_NIFI_BEACON_PACE", -1);
+    TsfSetting = EnvInt("MELONDS_NIFI_TSF", -1);
+    TsfCmd = EnvInt("MELONDS_NIFI_TSF_CMD", 0) != 0;
+    TsfCounter = (u8)(EnvInt("MELONDS_NIFI_TSF_COUNTER", 0) & 3);
     EarlyAckOptIn = EnvInt("MELONDS_NIFI_EARLY_ACK", 0) != 0;
     AssocQuietOptIn = EnvInt("MELONDS_NIFI_ASSOC_QUIET", 0) != 0;
+    if (EnvInt("MELONDS_NIFI_LONG_PREAMBLE", 0)) RadioOptions |= UDS_ESP32_NIFI_RADIO_LONG_PREAMBLE;
+    if (EnvInt("MELONDS_NIFI_11B", 0)) RadioOptions |= UDS_ESP32_NIFI_RADIO_11B_ONLY;
+    if (EnvInt("MELONDS_NIFI_NO_11B", 0)) RadioOptions |= 0x08; // UDS_NIFI_RADIO_NO_11B: the slot-time experiment
+    if (EnvInt("MELONDS_NIFI_DURATION_PROBE", 0)) RadioOptions |= 0x80; // UDS_NIFI_RADIO_PROBE: the board's duration probe
+    const int dbm = EnvInt("MELONDS_NIFI_TX_POWER", 0); // 2..21 dBm
+    if (dbm > 0) MaxTxPower = (u8)(std::min(std::max(dbm, 2), 21) * 4);
+    const int channel = EnvInt("MELONDS_NIFI_CHANNEL", 0);
+    if (channel >= 1 && channel <= 13) ChannelOverride = (u8)channel;
+    CmdGapUs = std::max(0, EnvInt("MELONDS_NIFI_CMD_GAP", 0));
+    ReplyTimeUs = std::min(std::max(0, EnvInt("MELONDS_NIFI_REPLY_TIME", 0)), 0xFFFF);
+    Stage2EarlyAck = EnvInt("MELONDS_NIFI_STAGE2_EARLY_ACK", 0) != 0;
+    Stage2AckWithCmd = EnvInt("MELONDS_NIFI_STAGE2_ACK_WITH_CMD", 0) != 0;
+    PpduVariant = EnvInt("MELONDS_NIFI_PPDU_VARIANT", 0) & 7;
+    if (PpduVariant) RadioOptions |= (u8)(PpduVariant << 4);
+    Stage2Ppdu = EnvInt("MELONDS_NIFI_STAGE2_PPDU", 0) != 0;
+    Stage2AckDelayUs = EnvInt("MELONDS_NIFI_STAGE2_ACK_DELAY", -1);
+    Stage2ReplyTimeUs = std::min(EnvInt("MELONDS_NIFI_STAGE2_REPLY_TIME", -1), 0xFFFF);
+    if (const char* d = std::getenv("MELONDS_NIFI_STAGE2_CMD_DURATION"); d && *d)
+        Stage2CmdDuration = (int)std::min(std::strtoul(d, nullptr, 0), 0x7FFFul);
+    if (const char* s2count = std::getenv("MELONDS_NIFI_STAGE2_ACK_COUNT"); s2count && *s2count)
+        Stage2AckCount = (int)std::min(std::strtoul(s2count, nullptr, 0), 0xFFFFul);
+    Stage2Decoy = EnvInt("MELONDS_NIFI_STAGE2_DECOY", 0) != 0;
+    Stage2No11b = EnvInt("MELONDS_NIFI_STAGE2_NO_11B", 0) != 0;
+    BaseRadioOptions = RadioOptions;
+    Stage2Vtsf = EnvInt("MELONDS_NIFI_STAGE2_VTSF", 0) != 0;
+    Stage2ReplyGapUs = std::max(0, EnvInt("MELONDS_NIFI_STAGE2_REPLY_GAP", 0));
 }
 
 ESP32MP::~ESP32MP() noexcept
@@ -191,6 +222,7 @@ bool ESP32MP::Open()
     handlers.context = this;
     handlers.nifiRx = RxTrampoline;
     handlers.nifiTx = TxTrampoline;
+    handlers.nifiBeacon = BeaconTrampoline;
     handlers.status = StatusTrampoline;
     handlers.txDoneFrame = TxDoneTrampoline;
     handlers.log = LogTrampoline;
@@ -230,7 +262,40 @@ bool ESP32MP::Open()
             Esp->info.major, Esp->info.minor, AckMode, AckDelayUs, AckCountFromMelonDS ? "melonDS's, first " : "", AckCount,
             ReplyTimeoutMs, QuickAuth ? "on" : "off",
             QuickAssoc == 0 ? "off" : QuickAssoc > 0 ? "every host" : "Download Play hosts");
+    LogLine("TSF mode: %s", !udsEsp32HasNifiTsf(Esp.get()) ? "not in this board's firmware"
+                             : TsfSetting == 0             ? "off (MELONDS_NIFI_TSF=0)"
+                             : TsfSetting > 0              ? "every host but Download Play's"
+                                                           : "Gen 5 hosts");
     LogLine("bridge beacon clock: %s", BeaconPace == 0 ? "off" : BeaconPace > 0 ? "every host" : "Download Play hosts");
+    if (Stage2No11b)
+        LogLine("Download Station only: the board's radio without 802.11b once the client answers (MELONDS_NIFI_STAGE2_NO_11B)");
+    if (Stage2Decoy)
+        LogLine("Download Station only: the board's radio on a twin address after the download, so it ACKs no replies "
+                "(MELONDS_NIFI_STAGE2_DECOY)");
+    if (Stage2EarlyAck)
+        LogLine("Download Station only: early MP ACK, %s (MELONDS_NIFI_STAGE2_EARLY_ACK / _ACK_DELAY)",
+                Stage2AckDelayUs >= 0 ? (std::to_string(Stage2AckDelayUs) + " us after the CMD").c_str() : "the early ACK's own delay");
+    if (PpduVariant || Stage2Ppdu)
+        LogLine("CMD duration experiment: board variant %d, %s (MELONDS_NIFI_PPDU_VARIANT / MELONDS_NIFI_STAGE2_PPDU)", PpduVariant,
+                Stage2Ppdu ? "on the Download Station's CMDs" : "on no CMD");
+    if (Stage2AckWithCmd)
+        LogLine("Download Station only: each MP ACK handed to the radio with its CMD (MELONDS_NIFI_STAGE2_ACK_WITH_CMD; needs the "
+                "firmware with UDS_NIFI_ACK_WITH_CMD)");
+    if (Stage2ReplyGapUs)
+        LogLine("Download Station only: a CMD at least %d us after the last reply (MELONDS_NIFI_STAGE2_REPLY_GAP)", Stage2ReplyGapUs);
+    if (Stage2Vtsf) LogLine("Download Station only: beacon vtsf moved onto the bridge clock's TSF (MELONDS_NIFI_STAGE2_VTSF)");
+    if (Stage2AckCount >= 0) LogLine("Download Station only: MP ACK count %04X (MELONDS_NIFI_STAGE2_ACK_COUNT)", Stage2AckCount);
+    if (Stage2CmdDuration >= 0)
+        LogLine("Download Station only: CMD duration field %04X on the air (MELONDS_NIFI_STAGE2_CMD_DURATION)", Stage2CmdDuration);
+    if (Stage2ReplyTimeUs >= 0)
+        LogLine("Download Station only: CMD reply time %s (MELONDS_NIFI_STAGE2_REPLY_TIME)",
+                Stage2ReplyTimeUs ? (std::to_string(Stage2ReplyTimeUs) + " us at least").c_str() : "as melonDS sends it");
+    if (ReplyTimeUs) LogLine("CMD reply time: at least %d us on the air (MELONDS_NIFI_REPLY_TIME)", ReplyTimeUs);
+    if (CmdGapUs) LogLine("CMD spacing: at least %d us between CMDs (MELONDS_NIFI_CMD_GAP)", CmdGapUs);
+    if (ChannelOverride) LogLine("channel override: the board hosts on channel %u (MELONDS_NIFI_CHANNEL)", ChannelOverride);
+    LogLine("board radio as host: %s preamble, %s, %s", (RadioOptions & UDS_ESP32_NIFI_RADIO_LONG_PREAMBLE) ? "long" : "short",
+            (RadioOptions & UDS_ESP32_NIFI_RADIO_11B_ONLY) ? "802.11b only" : (RadioOptions & 0x08) ? "802.11g/n (no b)" : "802.11b/g",
+            MaxTxPower ? (std::to_string(MaxTxPower / 4) + " dBm cap").c_str() : "full power");
     Reader = std::thread([this] { ReaderLoop(); });
     Pacer = std::thread([this] { PacerLoop(); });
     return true;
@@ -263,6 +328,8 @@ void ESP32MP::Close()
     }
     Ready = false;
     Hosting = false;
+    TsfHost = false;
+    TsfTemplate.clear();
     LastBeacon.clear();
     LogLine("closed");
     CloseLogs();
@@ -276,6 +343,10 @@ void ESP32MP::PollBoard()
         Log(LogLevel::Error, "ESP32 NiFi: the board's port failed\n");
         Ready = false;
     }
+    // melonDS went quiet (it is scanning, or its host closed): the board's beacons stop with it.
+    if (Esp && Ready && !TsfTemplate.empty() &&
+        std::chrono::steady_clock::now() - LastBeaconAt > std::chrono::microseconds((u64)BeaconTu * 1024 * 2 + 100000))
+        ClearTsfTemplate("melonDS stopped beaconing");
 }
 
 void ESP32MP::ReaderLoop()
@@ -303,6 +374,28 @@ void ESP32MP::Process()
                 "%u frames in, %u out",
                 CmdsSent, RepliesHeard, RepliesMissed, Exchanges ? ExchangeMsTotal / Exchanges : 0.0, ExchangeMsMax, CmdTimeouts,
                 CmdsRefused, LateReplies, FramesIn, FramesOut);
+        if (CmdGapUs)
+            LogLine("  CMD spacing: %u CMDs held, %.2f ms on average", CmdsHeld, CmdsHeld ? CmdHeldMsTotal / CmdsHeld : 0.0);
+        CmdsHeld = 0;
+        CmdHeldMsTotal = 0;
+        {
+            std::lock_guard<std::mutex> qlock(QueueLock);
+            if (!ReplyDurations.empty())
+            {
+                std::string line;
+                for (const auto& d : ReplyDurations) line += " " + std::to_string(d.first) + "x" + std::to_string(d.second);
+                LogLine("  reply durations (us x count):%s", line.c_str());
+                ReplyDurations.clear();
+            }
+        }
+        if (MelonAcks)
+            LogLine("  melonDS's own ACKs: %u, %u saying a client failed (mask %04X)", MelonAcks, MelonAcksFailed, MelonFailMasks);
+        MelonAcks = MelonAcksFailed = 0;
+        MelonFailMasks = 0;
+        if (Stage2ReplyGapUs && Stage2Held)
+            LogLine("  Download Station reply gap: %u CMDs held, %.2f ms on average", Stage2Held, Stage2HeldMs / Stage2Held);
+        Stage2Held = 0;
+        Stage2HeldMs = 0;
         Exchanges = 0;
         ExchangeMsTotal = 0;
         ExchangeMsMax = 0;
@@ -321,10 +414,55 @@ void ESP32MP::End(int inst)
     if (Users > 0 && --Users == 0) Close();
 }
 
-void ESP32MP::StartHost(u8 channel, const u8* mac, u16 beaconTu)
+bool ESP32MP::WantsTsf(const u8* mpdu, int length) const
+{
+    if (TsfSetting == 0 || !udsEsp32HasNifiTsf(Esp.get())) return false;
+    for (int at = 36; at + 2 <= length && at + 2 + mpdu[at + 1] <= length; at += 2 + mpdu[at + 1])
+    {
+        const u8* e = mpdu + at + 2;
+        if (mpdu[at] != 0xDD || mpdu[at + 1] < 24 || e[0] != 0x00 || e[1] != 0x09 || e[2] != 0xBF || e[3] != 0x00) continue;
+        if (e[19] == 0x0B) return false; // Download Play keeps the bridge's own clock, which it has downloaded with
+        return TsfSetting > 0 || (e[12] | (e[13] << 8) | (e[14] << 16) | ((u32)e[15] << 24)) == 0x1380;
+    }
+    return false;
+}
+
+void ESP32MP::ClearTsfTemplate(const char* why)
 {
     // Under PortLock.
-    if (!udsEsp32NifiHost(Esp.get(), channel, 0, mac, beaconTu)) return;
+    if (TsfTemplate.empty()) return;
+    static const u8 kNone = 0;
+    udsEsp32SetBeacon(Esp.get(), &kNone, 0);
+    TsfTemplate.clear();
+    LogLine("TSF mode: the board's beacons stopped (%s)", why);
+}
+
+void ESP32MP::OnBeacon(const UDSEsp32NifiBeacon* b)
+{
+    // Under PortLock (inside udsEsp32Poll). The pcap gets the template with the TSF and sequence number the board gave it.
+    std::vector<u8> sent = TsfTemplate;
+    if (sent.size() >= 36)
+    {
+        for (int i = 0; i < 8; i++) sent[24 + i] = (u8)(b->tsf >> (8 * i));
+        sent[22] = (u8)(b->seq << 4);
+        sent[23] = (u8)(b->seq >> 4);
+        PcapFrame(sent.data(), sent.size());
+    }
+    if (++TsfBeacons <= 5 || TsfBeacons % 100 == 0 || (b->flags & 2))
+        LogLine("board beacon %u: counter %u at %llu (%+lld us from its TBTT%s); counters %u %u %u %u", b->seq, b->counter,
+                (unsigned long long)b->tsf, (long long)(b->tsf - b->target), (b->flags & 2) ? ", after a skipped slot" : "",
+                b->counters[0], b->counters[1], b->counters[2], b->counters[3]);
+}
+
+void ESP32MP::StartHost(u8 channel, const u8* mac, u16 beaconTu, bool tsf)
+{
+    // Under PortLock.
+    if (tsf ? !udsEsp32NifiHostTsf(Esp.get(), AirChannel(channel), HostFlags, mac, beaconTu, RadioOptions, MaxTxPower, TsfCounter, 0)
+            : !udsEsp32NifiHost(Esp.get(), AirChannel(channel), HostFlags, mac, beaconTu, RadioOptions, MaxTxPower))
+        return;
+    TsfHost = tsf;
+    TsfTemplate.clear();
+    TsfBeacons = 0;
     Hosting = true;
     Channel = channel;
     BeaconTu = beaconTu;
@@ -339,9 +477,14 @@ void ESP32MP::StartHost(u8 channel, const u8* mac, u16 beaconTu)
         LastSentBeacon.mpdu.clear();
     }
     Log(LogLevel::Info, "ESP32 NiFi: hosting as %02X:%02X:%02X:%02X:%02X:%02X on channel %u, beacon every %u TU\n", mac[0], mac[1],
-        mac[2], mac[3], mac[4], mac[5], channel, beaconTu);
-    LogLine("hosting as %02X:%02X:%02X:%02X:%02X:%02X on channel %u, beacon every %u TU", mac[0], mac[1], mac[2], mac[3], mac[4],
-            mac[5], channel, beaconTu);
+        mac[2], mac[3], mac[4], mac[5], AirChannel(channel), beaconTu);
+    LogLine("hosting as %02X:%02X:%02X:%02X:%02X:%02X on channel %u%s, beacon every %u TU%s", mac[0], mac[1], mac[2], mac[3], mac[4],
+            mac[5], AirChannel(channel), ChannelOverride ? " (override)" : "", beaconTu,
+            (HostFlags & UDS_ESP32_NIFI_HOST_DECOY) ? ", radio on a twin address (no 802.11 ACKs)" : "");
+    if (ChannelOverride) LogLine("  melonDS's own channel: %u", channel);
+    if (tsf)
+        LogLine("TSF mode: the board sends the beacons on its radio's TSF counter %u%s", TsfCounter,
+                TsfCmd ? ", and holds each CMD for its vblank (MELONDS_NIFI_TSF_CMD=1)" : "");
 }
 
 int ESP32MP::SendPacket(int inst, u8* data, int len, u64 timestamp)
@@ -351,6 +494,15 @@ int ESP32MP::SendPacket(int inst, u8* data, int len, u64 timestamp)
     Frame f;
     if (!Ready || !ParseFrame(data, len, f)) return 0;
     const u16 fc = f.mpdu[0] | (f.mpdu[1] << 8);
+    std::vector<u8> retuned;
+    if (ChannelOverride && ((fc & 0x00FC) == 0x0080 || (fc & 0x00FC) == 0x0050) && f.length >= 36)
+    {
+        // The DS Parameter Set element (tag 3) of a beacon or probe response: the channel the board is really on.
+        retuned.assign(f.mpdu, f.mpdu + f.length);
+        for (int i = 36; i + 2 <= f.length && i + 2 + retuned[i + 1] <= f.length; i += 2 + retuned[i + 1])
+            if (retuned[i] == 3 && retuned[i + 1] == 1) retuned[i + 2] = ChannelOverride;
+        f.mpdu = retuned.data();
+    }
     std::lock_guard<std::mutex> lock(PortLock);
     if ((fc & 0x00FC) == 0x0080 && f.length >= 36)
     {
@@ -359,19 +511,32 @@ int ESP32MP::SendPacket(int inst, u8* data, int len, u64 timestamp)
         // advertised the room while melonDS was elsewhere, and the retail DS's joins then went unanswered. The board follows the
         // emulated DS's address (a restart of its host mode) and channel (a channel switch only).
         const u16 tu = f.mpdu[32] | (f.mpdu[33] << 8);
-        if (!Hosting || !MacEqual(f.mpdu + 10, HostMac))
+        // In TSF mode the board takes a new beacon interval from the template itself: a restart would set its radio's clock back.
+        const bool tsf = WantsTsf(f.mpdu, f.length);
+        if (!Hosting || !MacEqual(f.mpdu + 10, HostMac) || tsf != TsfHost)
         {
-            StartHost(f.channel, f.mpdu + 10, tu);
+            HostFlags = 0; // a new host: the plain host mode again
+            StartHost(f.channel, f.mpdu + 10, tu, tsf);
             static const u8 kNone = 0;
             udsEsp32SetBeacon(Esp.get(), &kNone, 0); // no template: the board sends no beacon of its own
         }
         else if (f.channel != Channel)
         {
-            udsEsp32SetChannel(Esp.get(), f.channel);
+            // Off the old channel first: the last beacon there would otherwise follow melonDS to the new one.
+            ClearTsfTemplate("melonDS changed channel");
+            if (AirChannel(f.channel) != AirChannel(Channel)) udsEsp32SetChannel(Esp.get(), AirChannel(f.channel));
             LogLine("channel %u -> %u", Channel, f.channel);
             Channel = f.channel;
         }
-        if (!PaceBeacon(f.mpdu, f.length, f.rate == 0x14 ? 4 : 2))
+        if (TsfHost)
+        {
+            // The board's template from now on; OnBeacon records each one it sends.
+            if (tu != BeaconTu) LogLine("beacon interval %u -> %u TU", BeaconTu, tu);
+            BeaconTu = tu;
+            TsfTemplate.assign(f.mpdu, f.mpdu + f.length);
+            udsEsp32SetBeacon(Esp.get(), f.mpdu, f.length);
+        }
+        else if (!PaceBeacon(f.mpdu, f.length, f.rate == 0x14 ? 4 : 2))
         {
             udsEsp32TxFrame(Esp.get(), 0, f.rate == 0x14 ? 4 : 2, f.mpdu, f.length);
             PcapFrame(f.mpdu, f.length);
@@ -419,6 +584,7 @@ int ESP32MP::SendPacket(int inst, u8* data, int len, u64 timestamp)
             return len;
         }
         if (aid >= 1 && aid <= 15) ClientAid[MacKey(f.mpdu + 4)] = aid;
+        if (aid >= 1 && aid <= 15) ClientJoined(MacKey(f.mpdu + 4), f.mpdu + 4);
     }
     if ((fc & 0x00FC) == 0x0010) NoteAssociation();
     udsEsp32TxFrame(Esp.get(), 0, f.rate == 0x14 ? 4 : 2, f.mpdu, f.length);
@@ -461,7 +627,40 @@ int ESP32MP::SendCmd(int inst, u8* data, int len, u64 timestamp)
     Frame f;
     if (!Ready || !Hosting || !ParseFrame(data, len, f)) return 0;
     // Opt-in only (MELONDS_NIFI_EARLY_ACK=1): the 14:44 run with it on never got past authentication.
-    const bool earlyAck = EarlyAckOptIn && !AckModeFromEnv && PacingThisHost && f.length >= 28;
+    bool earlyAck = EarlyAckOptIn && !AckModeFromEnv && PacingThisHost && f.length >= 28;
+    bool stage2Ack = false;
+    bool stage2 = false;
+    if (Stage2ReplyGapUs && Stage2Now)
+    {
+        // Held until Stage2ReplyGapUs after the last reply (see Stage2ReplyGapUs). Spun, as below.
+        std::chrono::steady_clock::time_point last;
+        {
+            std::lock_guard<std::mutex> qlock(QueueLock);
+            last = LastReplyAt;
+        }
+        const auto due = last + std::chrono::microseconds(Stage2ReplyGapUs);
+        auto now = std::chrono::steady_clock::now();
+        if (now < due)
+        {
+            const auto start = now;
+            while ((now = std::chrono::steady_clock::now()) < due) std::this_thread::yield();
+            Stage2Held++;
+            Stage2HeldMs += std::chrono::duration<double, std::milli>(now - start).count();
+        }
+    }
+    if (CmdGapUs)
+    {
+        // Held until CmdGapUs after the previous CMD went to the board. Spun, not slept: a Windows sleep is a millisecond or more.
+        const auto due = LastCmdOut + std::chrono::microseconds(CmdGapUs);
+        auto now = std::chrono::steady_clock::now();
+        if (now < due)
+        {
+            const auto start = now;
+            while ((now = std::chrono::steady_clock::now()) < due) std::this_thread::yield();
+            CmdsHeld++;
+            CmdHeldMsTotal += std::chrono::duration<double, std::milli>(now - start).count();
+        }
+    }
     {
         std::lock_guard<std::mutex> qlock(QueueLock);
         for (auto& r : Replies) r.clear();
@@ -470,6 +669,10 @@ int ESP32MP::SendCmd(int inst, u8* data, int len, u64 timestamp)
         CmdSeq = (u16)((f.mpdu[22] | (f.mpdu[23] << 8)) >> 4);
         CmdReported = false;
         CmdSentAt = std::chrono::steady_clock::now();
+        // The Download Station's early ACK: its sessions only (Stage2Session), Download Play's stay on the default ACK.
+        stage2 = Stage2Session;
+        stage2Ack = !earlyAck && (Stage2EarlyAck || Stage2AckWithCmd) && Stage2Session && !AckModeFromEnv && f.length >= 28;
+        earlyAck = earlyAck || stage2Ack;
         EarlyAckThisCmd = earlyAck;
     }
     u8 mode = AckMode;
@@ -482,7 +685,18 @@ int ESP32MP::SendCmd(int inst, u8* data, int len, u64 timestamp)
         for (int b = 1; b < 16; b++) clients += (mask >> b) & 1;
         mode = UDS_ESP32_NIFI_ACK_FIXED | UDS_ESP32_NIFI_ACK_OPTIMISTIC;
         if (!AckDelayFromEnv) delay = (u16)((f.mpdu[24] | (f.mpdu[25] << 8)) * (clients ? clients : 1) + 20);
-        if (!LoggedDownloadPlayAck)
+        if (stage2Ack && Stage2AckDelayUs >= 0) delay = (u16)Stage2AckDelayUs;
+        if (stage2Ack && Stage2AckWithCmd)
+        {
+            mode |= UDS_ESP32_NIFI_ACK_WITH_CMD;
+            delay = 0;
+        }
+        if (stage2Ack && !LoggedStage2Ack)
+        {
+            LoggedStage2Ack = true;
+            LogLine("Download Station: each MP ACK %u us after its CMD, every client reported heard", delay);
+        }
+        if (!stage2Ack && !LoggedDownloadPlayAck)
         {
             LoggedDownloadPlayAck = true;
             LogLine("Download Play host: each MP ACK %u us after its CMD, every client reported heard (MELONDS_NIFI_ACK sets the mode)",
@@ -490,7 +704,36 @@ int ESP32MP::SendCmd(int inst, u8* data, int len, u64 timestamp)
         }
     }
     std::lock_guard<std::mutex> lock(PortLock);
-    udsEsp32NifiCmd(Esp.get(), mode, delay, AckCount, f.mpdu, f.length);
+    std::vector<u8> widened;
+    const int replyTime = (stage2 && Stage2ReplyTimeUs >= 0) ? Stage2ReplyTimeUs : ReplyTimeUs;
+    if (replyTime && f.length >= 28 && (f.mpdu[24] | (f.mpdu[25] << 8)) < replyTime)
+    {
+        // The reply window, as the DS sizes it from the reply time: see ReplyTimeUs. melonDS's own frame is left as it is.
+        widened.assign(f.mpdu, f.mpdu + f.length);
+        if (!LoggedReplyTime)
+        {
+            LoggedReplyTime = true;
+            LogLine("CMD reply time %u us raised to %d us on the air", widened[24] | (widened[25] << 8), replyTime);
+        }
+        widened[24] = (u8)replyTime;
+        widened[25] = (u8)(replyTime >> 8);
+        f.mpdu = widened.data();
+    }
+    if (stage2 && Stage2CmdDuration >= 0 && f.length >= 24)
+    {
+        if (widened.empty())
+        {
+            widened.assign(f.mpdu, f.mpdu + f.length);
+            f.mpdu = widened.data();
+        }
+        widened[2] = (u8)Stage2CmdDuration;
+        widened[3] = (u8)(Stage2CmdDuration >> 8);
+    }
+    LastCmdOut = std::chrono::steady_clock::now();
+    const u16 count = (stage2 && Stage2AckCount >= 0) ? (u16)Stage2AckCount : AckCount;
+    if (stage2 && Stage2Ppdu) mode |= 0x20; // UDS_NIFI_ACK_PPDU
+    if (TsfHost && TsfCmd) mode |= UDS_ESP32_NIFI_ACK_AT_VBLANK;
+    udsEsp32NifiCmd(Esp.get(), mode, delay, count, f.mpdu, f.length);
     CmdsSent++;
     PcapFrame(f.mpdu, f.length);
     return len;
@@ -513,7 +756,15 @@ int ESP32MP::SendAck(int inst, u8* data, int len, u64 timestamp)
     (void)inst;
     (void)timestamp;
     Frame f;
-    if (AckCountFromMelonDS && ParseFrame(data, len, f) && f.length >= 26) AckCount = f.mpdu[24] | (f.mpdu[25] << 8);
+    if (!ParseFrame(data, len, f) || f.length < 28) return len;
+    if (AckCountFromMelonDS) AckCount = f.mpdu[24] | (f.mpdu[25] << 8);
+    const u16 fail = f.mpdu[26] | (f.mpdu[27] << 8);
+    MelonAcks++;
+    if (fail)
+    {
+        MelonAcksFailed++;
+        MelonFailMasks |= fail;
+    }
     return len;
 }
 
@@ -602,13 +853,45 @@ void ESP32MP::OnRx(const UDSEsp32NifiRx* rx)
     std::vector<u8> packet(12 + withFcs + ((rx->flags & UDS_ESP32_NIFI_RX_FCS) ? 0 : 4), 0);
     const bool twoMbps = rx->rate == 1 || rx->rate == 5;
     packet[8] = twoMbps ? 0x14 : 0x0A;
-    packet[9] = rx->channel;
+    packet[9] = ChannelOverride ? Channel : rx->channel; // with the override, as if on melonDS's own channel
     const u16 framelen = (u16)(packet.size() - 12);
     packet[10] = (u8)framelen;
     packet[11] = (u8)(framelen >> 8);
     std::memcpy(packet.data() + 12, m, withFcs);
     PcapFrame(m, mpduLength);
 
+    // Stage2Decoy: a join or a leave puts the plain host mode back (the join needs its 802.11 ACKs); otherwise a Download Station
+    // session's first reply switches to the twin address. Under PortLock, as below.
+    if ((Stage2Decoy || Stage2No11b) && Hosting)
+    {
+        const u8 st = m[0] & 0xFC;
+        const bool joinOrLeave = mpduLength >= 24 && (st == 0xB0 || st == 0xC0 || st == 0xA0 || st == 0x00) && MacEqual(m + 4, HostMac);
+        bool pending;
+        {
+            std::lock_guard<std::mutex> qlock(QueueLock);
+            pending = DecoyPending;
+            DecoyPending = false;
+        }
+        u8 mac[6];
+        std::memcpy(mac, HostMac, 6);
+        if (Stage2Switched && joinOrLeave)
+        {
+            HostFlags = 0;
+            RadioOptions = BaseRadioOptions;
+            Stage2Switched = false;
+            LogLine("fc %02X from the client: plain host mode again", m[0]);
+            StartHost(Channel, mac, BeaconTu);
+        }
+        else if (pending && !Stage2Switched)
+        {
+            if (Stage2Decoy) HostFlags = UDS_ESP32_NIFI_HOST_DECOY;
+            if (Stage2No11b) RadioOptions = (u8)(BaseRadioOptions | 0x08); // UDS_NIFI_RADIO_NO_11B
+            Stage2Switched = true;
+            LogLine("Download Station session answering: host mode restarted%s%s", Stage2Decoy ? " on the twin address" : "",
+                    Stage2No11b ? " without 802.11b" : "");
+            StartHost(Channel, mac, BeaconTu);
+        }
+    }
     // An open-system authentication request to the emulated host: answered from here at once (QuickAuth). Under PortLock (this
     // runs inside udsEsp32Poll), so the board can be written to directly.
     if (QuickAuth && Hosting && mpduLength >= 30 && (m[0] & 0xFC) == 0xB0 && MacEqual(m + 4, HostMac) && (m[24] | (m[25] << 8)) == 0 &&
@@ -637,6 +920,10 @@ void ESP32MP::OnRx(const UDSEsp32NifiRx* rx)
         if (packet.size() > kReplySlot) return;
         Replies[aid] = std::move(packet);
         ReplyMask |= (u16)(1 << aid);
+        SessionReplies[MacKey(m + 10)]++;
+        ReplyDurations[(u16)(m[2] | (m[3] << 8))]++;
+        LastReplyAt = std::chrono::steady_clock::now();
+        if ((Stage2Decoy || Stage2No11b) && Stage2Session && !Stage2Switched) DecoyPending = true;
         return;
     }
     if (MacEqual(m + 4, kMpCmd) || MacEqual(m + 4, kMpAck)) return; // another host's
@@ -809,6 +1096,34 @@ void ESP32MP::PacerLoop()
         lock.unlock();
         if (beacon.mpdu.size() >= 36)
         {
+            if (Stage2Vtsf && Stage2Now)
+            {
+                // melonDS's vtsf, kept as far before the clock's TSF as it was before melonDS's own TSF (see Stage2Vtsf).
+                u64 own = 0;
+                for (int i = 0; i < 8; i++) own |= (u64)beacon.mpdu[24 + i] << (8 * i);
+                size_t at = 36;
+                while (at + 2 <= beacon.mpdu.size())
+                {
+                    const u8 tag = beacon.mpdu[at], len = beacon.mpdu[at + 1];
+                    if (at + 2 + len > beacon.mpdu.size()) break;
+                    u8* e = beacon.mpdu.data() + at + 2;
+                    if (tag == 0xDD && len >= 8 && e[0] == 0x00 && e[1] == 0x09 && e[2] == 0xBF)
+                    {
+                        const u16 vt = e[6] | (e[7] << 8);
+                        if (vt)
+                        {
+                            const u16 before = (u16)((own >> 6) - vt);
+                            const u16 moved = (u16)((tsf >> 6) - before);
+                            e[6] = (u8)moved;
+                            e[7] = (u8)(moved >> 8);
+                            if (VtsfFixed++ == 0)
+                                LogLine("beacon vtsf: %u -> %u (%.2f ms before the TSF, as melonDS had it)", vt, moved, before * 0.064);
+                        }
+                        break;
+                    }
+                    at += 2 + len;
+                }
+            }
             for (int i = 0; i < 8; i++) beacon.mpdu[24 + i] = (u8)(tsf >> (8 * i));
             {
                 std::lock_guard<std::mutex> port(PortLock);
@@ -818,6 +1133,26 @@ void ESP32MP::PacerLoop()
         }
         lock.lock();
     }
+}
+
+void ESP32MP::OnBoardLog(const char* text, size_t length)
+{
+    while (length && (text[length - 1] == '\n' || text[length - 1] == '\r')) length--;
+    LogLine("board: %.*s", (int)length, text);
+}
+
+void ESP32MP::ClientJoined(u64 client, const u8* mac)
+{
+    // Under QueueLock. The session that just ended: a download if it got kDownloadReplies replies.
+    const auto now = std::chrono::steady_clock::now();
+    const u32 previous = SessionReplies[client];
+    if (previous >= kDownloadReplies) Downloaded[client] = now;
+    SessionReplies[client] = 0;
+    auto done = Downloaded.find(client);
+    Stage2Session = done != Downloaded.end() && now - done->second < std::chrono::seconds(kStage2WindowS);
+    Stage2Now = Stage2Session;
+    LogLine("client %02X:%02X:%02X:%02X:%02X:%02X joined: %s (its previous session got %u replies)", mac[0], mac[1], mac[2], mac[3],
+            mac[4], mac[5], Stage2Session ? "Download Station session" : "Download Play session", previous);
 }
 
 void ESP32MP::NoteAssociation()
@@ -870,6 +1205,7 @@ void ESP32MP::QuickAssociate(const u8* request)
         std::lock_guard<std::mutex> lock(QueueLock);
         QuickAssocAt[MacKey(request + 10)] = {std::chrono::steady_clock::now(), aid};
         ClientAid[MacKey(request + 10)] = aid;
+        ClientJoined(MacKey(request + 10), request + 10);
     }
     LogLine("quick association: answered %02X:%02X:%02X:%02X:%02X:%02X with AID %u", request[10], request[11], request[12],
             request[13], request[14], request[15], aid);
