@@ -33,6 +33,7 @@ enum MPInterfaceType
     MPInterface_LAN,
     MPInterface_Netplay,
     MPInterface_ESP32, // a real DS through an ESP32 board (ESP32MP.h)
+    MPInterface_Ldnd,  // a real DS through a USB Wi-Fi adapter run by ldnd.exe (LdndMP.h)
 };
 
 struct MPPacketHeader

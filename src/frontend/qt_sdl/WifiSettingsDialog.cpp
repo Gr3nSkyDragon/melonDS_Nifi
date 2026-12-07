@@ -85,21 +85,31 @@ WifiSettingsDialog::WifiSettingsDialog(QWidget* parent) : QDialog(parent), ui(ne
     ui->rbIndirectMode->setChecked(!direct);
     if (!haspcap) ui->rbDirectMode->setEnabled(false);
 
-    // The ESP32 board for local wireless. MELONDS_NIFI_ESP32 turns it on (and names the port) whatever is saved here.
+    // The radio for local wireless with a retail DS: none, an ESP32 board, or a USB Wi-Fi adapter through ldnd.exe.
+    // MELONDS_NIFI_ESP32 (which also names the port) or MELONDS_NIFI_LDND choose one whatever is saved here.
     std::string port = cfg.GetString("ESP32.Port");
     ui->txtESP32Port->setText(port == "auto" ? "" : QString::fromStdString(port));
-    if (esp32ForcedByEnv())
+#ifndef _WIN32
+    ui->rbLdnd->setEnabled(false);
+    ui->rbLdnd->setToolTip("ldnd.exe runs on Windows only");
+#endif
+    if (esp32ForcedByEnv() || ldndForcedByEnv())
     {
-        ui->cbESP32->setChecked(true);
-        ui->cbESP32->setEnabled(false);
-        ui->txtESP32Port->setEnabled(false);
-        ui->lblESP32Port->setEnabled(false);
-        ui->cbESP32->setToolTip("On: set by the MELONDS_NIFI_ESP32 environment variable");
+        (esp32ForcedByEnv() ? ui->rbESP32 : ui->rbLdnd)->setChecked(true);
+        const QString why = esp32ForcedByEnv() ? "Set by the MELONDS_NIFI_ESP32 environment variable"
+                                               : "Set by the MELONDS_NIFI_LDND environment variable";
+        for (QRadioButton* rb : {ui->rbRadioOff, ui->rbESP32, ui->rbLdnd})
+        {
+            rb->setEnabled(false);
+            rb->setToolTip(why);
+        }
     }
+    else if (cfg.GetBool("ESP32.Enabled"))
+        ui->rbESP32->setChecked(true);
+    else if (cfg.GetBool("Ldnd.Enabled"))
+        ui->rbLdnd->setChecked(true);
     else
-    {
-        ui->cbESP32->setChecked(cfg.GetBool("ESP32.Enabled"));
-    }
+        ui->rbRadioOff->setChecked(true);
 
     updateAdapterControls();
     updateESP32Controls();
@@ -138,18 +148,22 @@ void WifiSettingsDialog::done(int r)
             cfg.SetString("LAN.Device", adapters[sel].DeviceName);
         }
 
-        if (!esp32ForcedByEnv())
+        if (!esp32ForcedByEnv() && !ldndForcedByEnv())
         {
-            bool esp32 = ui->cbESP32->isChecked();
+            bool esp32 = ui->rbESP32->isChecked();
+            bool ldnd = ui->rbLdnd->isChecked();
             std::string port = ui->txtESP32Port->text().trimmed().toStdString();
             if (port.empty()) port = "auto";
-            bool changed = esp32 != cfg.GetBool("ESP32.Enabled") || port != cfg.GetString("ESP32.Port");
+            bool changed = esp32 != cfg.GetBool("ESP32.Enabled") || ldnd != cfg.GetBool("Ldnd.Enabled") ||
+                           port != cfg.GetString("ESP32.Port");
             cfg.SetBool("ESP32.Enabled", esp32);
+            cfg.SetBool("Ldnd.Enabled", ldnd);
             cfg.SetString("ESP32.Port", port);
 
             // Outside a LAN or netplay session, switch local wireless over now (a LAN session goes back to it when it ends).
             melonDS::MPInterfaceType type = melonDS::MPInterface::GetType();
-            if (changed && (type == melonDS::MPInterface_Local || type == melonDS::MPInterface_ESP32))
+            if (changed && (type == melonDS::MPInterface_Local || type == melonDS::MPInterface_ESP32 ||
+                            type == melonDS::MPInterface_Ldnd))
                 setMPInterface(defaultMPInterface());
         }
 
@@ -196,7 +210,7 @@ void WifiSettingsDialog::on_cbxDirectAdapter_currentIndexChanged(int sel)
     ui->lblAdapterIP->setText(QString(tmp));
 }
 
-void WifiSettingsDialog::on_cbESP32_toggled(bool checked)
+void WifiSettingsDialog::on_rbESP32_toggled(bool checked)
 {
     (void)checked;
     updateESP32Controls();
@@ -204,7 +218,7 @@ void WifiSettingsDialog::on_cbESP32_toggled(bool checked)
 
 void WifiSettingsDialog::updateESP32Controls()
 {
-    bool enable = !esp32ForcedByEnv() && ui->cbESP32->isChecked();
+    bool enable = !esp32ForcedByEnv() && !ldndForcedByEnv() && ui->rbESP32->isChecked();
     ui->txtESP32Port->setEnabled(enable);
     ui->lblESP32Port->setEnabled(enable);
 }

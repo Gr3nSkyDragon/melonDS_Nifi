@@ -20,6 +20,7 @@
 #include "LocalMP.h"
 #include "LAN.h"
 #include "ESP32MP.h"
+#include "LdndMP.h"
 
 namespace melonDS
 {
@@ -60,6 +61,10 @@ void MPInterface::Set(MPInterfaceType type)
 
     case MPInterface_ESP32:
         Current = std::make_unique<ESP32MP>();
+        break;
+
+    case MPInterface_Ldnd:
+        Current = std::make_unique<LdndMP>();
         break;
 
     default:

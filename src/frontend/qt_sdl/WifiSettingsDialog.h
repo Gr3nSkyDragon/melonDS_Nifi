@@ -62,7 +62,7 @@ private slots:
     void on_rbDirectMode_clicked();
     void on_rbIndirectMode_clicked();
     void on_cbxDirectAdapter_currentIndexChanged(int sel);
-    void on_cbESP32_toggled(bool checked);
+    void on_rbESP32_toggled(bool checked);
 
 private:
     Ui::WifiSettingsDialog* ui;

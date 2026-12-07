@@ -63,9 +63,12 @@ void broadcastInstanceCommand(int cmd, QVariant& param, int sourceinst);
 
 void setMPInterface(melonDS::MPInterfaceType type);
 // The local wireless interface outside LAN and netplay: an ESP32 board (net/ESP32MP.h) when the Wifi settings' "ESP32.Enabled"
-// is on or MELONDS_NIFI_ESP32 is set, local MP otherwise. Also hands ESP32MP the configured port.
+// is on or MELONDS_NIFI_ESP32 is set, a USB Wi-Fi adapter through ldnd.exe (net/LdndMP.h) when "Ldnd.Enabled" is on or
+// MELONDS_NIFI_LDND is set, local MP otherwise. Also hands ESP32MP the configured port.
 melonDS::MPInterfaceType defaultMPInterface();
 // Whether MELONDS_NIFI_ESP32 is set, which turns the ESP32 board on whatever the Wifi settings say.
 bool esp32ForcedByEnv();
+// Whether MELONDS_NIFI_LDND is set, which turns the USB Wi-Fi adapter on (unless MELONDS_NIFI_ESP32 is set too).
+bool ldndForcedByEnv();
 
 #endif // MAIN_H

@@ -221,11 +221,22 @@ bool esp32ForcedByEnv()
     return env && *env;
 }
 
+bool ldndForcedByEnv()
+{
+    const char* env = getenv("MELONDS_NIFI_LDND");
+    return env && *env;
+}
+
 MPInterfaceType defaultMPInterface()
 {
     Config::Table cfg = Config::GetGlobalTable();
     ESP32MP::ConfigPort = cfg.GetString("ESP32.Port");
-    return (esp32ForcedByEnv() || cfg.GetBool("ESP32.Enabled")) ? MPInterface_ESP32 : MPInterface_Local;
+    if (esp32ForcedByEnv()) return MPInterface_ESP32;
+    if (ldndForcedByEnv()) return MPInterface_Ldnd;
+    // The Wifi settings keep at most one of these on.
+    if (cfg.GetBool("ESP32.Enabled")) return MPInterface_ESP32;
+    if (cfg.GetBool("Ldnd.Enabled")) return MPInterface_Ldnd;
+    return MPInterface_Local;
 }
 
 void setMPInterface(MPInterfaceType type)
@@ -404,7 +415,8 @@ int main(int argc, char** argv)
 
     // default MP interface type is local MP
     // this will be changed if a LAN or netplay session is initiated
-    // or a real DS through an ESP32 board (net/ESP32MP.h): the Wifi settings' checkbox, or MELONDS_NIFI_ESP32 (a port, or "auto")
+    // or a real DS through an ESP32 board (net/ESP32MP.h) or a USB Wi-Fi adapter run by ldnd.exe (net/LdndMP.h): the Wifi
+    // settings' choice, or MELONDS_NIFI_ESP32 (a port, or "auto") / MELONDS_NIFI_LDND
     setMPInterface(defaultMPInterface());
 
     NetInit();

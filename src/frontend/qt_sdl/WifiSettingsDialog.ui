@@ -31,7 +31,7 @@
 }</string>
      </property>
      <property name="text">
-      <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;These settings control how melonDS connects to the internet for online features (typically called &amp;quot;Nintendo Wi-Fi Connection&amp;quot;) in games. &lt;/p&gt;&lt;p&gt;Local multiplayer features do not use the same network protocols as online play, so the settings here will have no effect on them (except when using an ESP32).&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
+      <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;These settings control how melonDS connects to the internet for online features (typically called &amp;quot;Nintendo Wi-Fi Connection&amp;quot;) in games. &lt;/p&gt;&lt;p&gt;Local multiplayer features do not use the same network protocols as online play, so the settings here will have no effect on them (except when using an ESP32 board or a USB Wi-Fi adapter for local wireless).&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
      </property>
      <property name="wordWrap">
       <bool>true</bool>
@@ -136,27 +136,37 @@
    <item>
     <widget class="QGroupBox" name="grpESP32">
      <property name="title">
-      <string>Local wireless: ESP32 board</string>
+      <string>Local wireless: a retail DS joins melonDS through</string>
      </property>
      <layout class="QGridLayout" name="gridLayoutESP32">
       <item row="0" column="0" colspan="2">
-       <widget class="QCheckBox" name="cbESP32">
+       <widget class="QRadioButton" name="rbRadioOff">
+        <property name="whatsThis">
+         <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;No radio: local multiplayer is between melonDS instances (and LAN play).&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
+        </property>
+        <property name="text">
+         <string>Nothing (local multiplayer between melonDS instances only)</string>
+        </property>
+       </widget>
+      </item>
+      <item row="1" column="0" colspan="2">
+       <widget class="QRadioButton" name="rbESP32">
         <property name="whatsThis">
          <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;Local multiplayer goes through an ESP32-S3 board running esp32-uds-bridge's uds firmware (3DS + DS) on this computer's USB, so that a retail DS can join a room melonDS hosts.&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
         </property>
         <property name="text">
-         <string>Use an ESP32 board for local wireless (a retail DS joins melonDS through it)</string>
+         <string>An ESP32 board</string>
         </property>
        </widget>
       </item>
-      <item row="1" column="0">
+      <item row="2" column="0">
        <widget class="QLabel" name="lblESP32Port">
         <property name="text">
          <string>Board's port:</string>
         </property>
        </widget>
       </item>
-      <item row="1" column="1">
+      <item row="2" column="1">
        <widget class="QLineEdit" name="txtESP32Port">
         <property name="whatsThis">
          <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;The board's serial port (COM5, say), or auto to find it by its USB ids.&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
@@ -166,10 +176,20 @@
         </property>
        </widget>
       </item>
-      <item row="2" column="0" colspan="2">
+      <item row="3" column="0" colspan="2">
+       <widget class="QRadioButton" name="rbLdnd">
+        <property name="whatsThis">
+         <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;Local multiplayer goes through a USB Wi-Fi adapter run by the legacy ldnd.exe (0.0.5, not ldnrs), as Azahar-UDS and mGBA-LDN use it: bind the adapter to WinUSB with Zadig, then start &lt;tt&gt;ldnd.exe --usb VID:PID --firmware &amp;lt;linux-firmware folder&amp;gt;&lt;/tt&gt; before the game turns on its local wireless. Windows only.&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
+        </property>
+        <property name="text">
+         <string>A USB Wi-Fi adapter through ldnd.exe (start ldnd.exe first)</string>
+        </property>
+       </widget>
+      </item>
+      <item row="4" column="0" colspan="2">
        <widget class="QLabel" name="lblESP32Note">
         <property name="text">
-         <string>Takes effect the next time a game turns on its local wireless. Local multiplayer with other melonDS instances and LAN play are off while it is on.</string>
+         <string>Takes effect the next time a game turns on its local wireless. Local multiplayer with other melonDS instances and LAN play are off while a radio is in use.</string>
         </property>
         <property name="wordWrap">
          <bool>true</bool>

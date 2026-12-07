@@ -12,6 +12,9 @@ add_library(net-utils STATIC
     ESP32MP.cpp
     esp32/uds-esp32.c
     esp32/esp32-serial.c
+    LdndMP.cpp
+    ldnd/ldnd-pipe.cpp
+    ldnd/nl80211-radio.cpp
 )
 
 if (WIN32)
