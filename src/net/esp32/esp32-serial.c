@@ -207,7 +207,9 @@ static bool _platformFindVendor(uint16_t vendorId, char* out, size_t capacity) {
 #include <termios.h>
 #include <errno.h>
 #include <poll.h>
-#include <glob.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <IOKit/serial/IOSerialKeys.h>
 #include <sys/ioctl.h>
 #include <IOKit/serial/ioss.h>
 
@@ -321,52 +323,157 @@ static bool _platformWrite(struct Esp32Serial* port,
     return true;
 }
 
+
+// Find the USB vendor ID by walking up the I/O Registry.
+static bool _usbVendor(io_registry_entry_t service, uint16_t* vendor) {
+    CFTypeRef value = IORegistryEntrySearchCFProperty(
+        service,
+        kIOServicePlane,
+        CFSTR("idVendor"),
+        kCFAllocatorDefault,
+        kIORegistryIterateRecursively | kIORegistryIterateParents
+    );
+
+    if (!value)
+        return false;
+
+    int number = 0;
+    bool valid = CFGetTypeID(value) == CFNumberGetTypeID()
+        && CFNumberGetValue((CFNumberRef) value,
+                           kCFNumberIntType, &number);
+
+    CFRelease(value);
+
+    if (valid)
+        *vendor = (uint16_t) number;
+
+    return valid;
+}
+
+static size_t _listPortsForVendor(
+    uint16_t vendorId, const char* description,
+    struct Esp32SerialPortInfo* out, size_t max) {
+
+    if (!max)
+        return 0;
+
+    CFMutableDictionaryRef matching =
+        IOServiceMatching(kIOSerialBSDServiceValue);
+
+    if (!matching)
+        return 0;
+
+    CFDictionarySetValue(
+        matching,
+        CFSTR(kIOSerialBSDTypeKey),
+        CFSTR(kIOSerialBSDAllTypes)
+    );
+
+    io_iterator_t iterator = IO_OBJECT_NULL;
+
+    if (IOServiceGetMatchingServices(
+            MACH_PORT_NULL, matching, &iterator) != KERN_SUCCESS)
+        return 0;
+
+    size_t count = 0;
+    io_object_t service;
+
+    while (count < max &&
+           (service = IOIteratorNext(iterator))) {
+
+        uint16_t vendor = 0;
+
+        if (_usbVendor(service, &vendor) &&
+            vendor == vendorId) {
+
+            CFTypeRef path =
+                IORegistryEntryCreateCFProperty(
+                    service,
+                    CFSTR(kIOCalloutDeviceKey),
+                    kCFAllocatorDefault,
+                    0
+                );
+
+            if (path) {
+                if (CFGetTypeID(path) == CFStringGetTypeID() &&
+                    CFStringGetCString(
+                        (CFStringRef) path,
+                        out[count].name,
+                        sizeof(out[count].name),
+                        kCFStringEncodingUTF8)) {
+
+                    snprintf(
+                        out[count].description,
+                        sizeof(out[count].description),
+                        "%s", description
+                    );
+
+                    ++count;
+                }
+
+                CFRelease(path);
+            }
+        }
+
+        IOObjectRelease(service);
+    }
+
+    IOObjectRelease(iterator);
+    return count;
+}
+
 static size_t _platformListEspressif(
     struct Esp32SerialPortInfo* out, size_t max) {
 
-    glob_t ports = {0};
+    static const struct {
+        uint16_t vendor;
+        const char* description;
+    } vendors[] = {
+        { 0x303A, "Espressif USB" },
+        { 0x10C4, "CP210x" },
+        { 0x1A86, "CH340/CH9102" },
+        { 0x0403, "FTDI" }
+    };
+
     size_t count = 0;
 
-    if (glob("/dev/cu.usbmodem*", 0, NULL, &ports) == 0) {
-        for (size_t i = 0; i < ports.gl_pathc && count < max; ++i) {
-            const char* name = ports.gl_pathv[i];
+    for (size_t i = 0;
+         i < sizeof(vendors) / sizeof(vendors[0]) &&
+         count < max; ++i) {
 
-            if (strlen(name) >= sizeof(out[count].name))
-                continue;
-
-            snprintf(out[count].name,
-                     sizeof(out[count].name), "%s", name);
-
-            snprintf(out[count].description,
-                     sizeof(out[count].description), "USB CDC");
-
-            ++count;
-        }
+        count += _listPortsForVendor(
+            vendors[i].vendor,
+            vendors[i].description,
+            out + count,
+            max - count
+        );
     }
 
-    globfree(&ports);
     return count;
 }
 
 static bool _platformFindEspressif(char* out, size_t capacity) {
     struct Esp32SerialPortInfo first;
 
-    if (!_platformListEspressif(&first, 1))
-        return false;
-
-    if (strlen(first.name) >= capacity)
+    if (!_platformListEspressif(&first, 1) ||
+        strlen(first.name) >= capacity)
         return false;
 
     strcpy(out, first.name);
     return true;
 }
 
-static bool _platformFindVendor(uint16_t vendorId,
-                                char* out, size_t capacity) {
-    (void) vendorId;
-    (void) out;
-    (void) capacity;
-    return false;
+static bool _platformFindVendor(
+    uint16_t vendorId, char* out, size_t capacity) {
+
+    struct Esp32SerialPortInfo first;
+
+    if (!_listPortsForVendor(vendorId, "", &first, 1) ||
+        strlen(first.name) >= capacity)
+        return false;
+
+    strcpy(out, first.name);
+    return true;
 }
 
 
@@ -413,7 +520,7 @@ static bool _platformFindVendor(uint16_t vendorId, char* out, size_t capacity) {
 
 // ---- Dispatch ---------------------------------------------------------------------------------------------------
 // The backend only ever calls the Esp32Serial* functions below. They forward to whichever implementation is installed:
-// the built-in one for this platform (Windows COM port; a stub elsewhere) unless a host application - e.g. an Android app
+// the built-in one for this platform (Windows COM port or macOS USB serial; a stub elsewhere) unless a host application - e.g. an Android app
 // that owns the USB permission and device handle - replaces it with Esp32SerialSetOps.
 
 static const struct Esp32SerialOps kPlatformOps = {

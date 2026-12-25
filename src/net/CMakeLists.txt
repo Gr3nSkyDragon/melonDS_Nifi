@@ -20,6 +20,12 @@ add_library(net-utils STATIC
 if (WIN32)
     # esp32/esp32-serial.c finds the board by its USB ids
     target_link_libraries(net-utils PRIVATE setupapi)
+elseif (APPLE)
+    find_library(IOKIT_FRAMEWORK IOKit REQUIRED)
+    find_library(COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
+    target_link_libraries(net-utils PRIVATE
+        ${IOKIT_FRAMEWORK}
+        ${COREFOUNDATION_FRAMEWORK})
 endif()
 
 target_include_directories(net-utils PUBLIC
