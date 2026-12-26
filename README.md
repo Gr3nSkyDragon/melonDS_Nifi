@@ -10,7 +10,9 @@ This fork and its primary unique feature(s) were coded using LLM generated mater
 
 This fork connects melonDS to a retail Nintendo DS (or a 3DS playing a DS game) over the DS's own local wireless, through an
 ESP32-S3 board on the computer's USB. It runs on Windows and macOS. Pokémon Gen 4 and Gen 5 trades have worked; other games are
-untested. A USB Wi-Fi adapter through `ldnd.exe` (Windows) is experimental, and no trade has worked with it yet.
+untested. A USB Wi-Fi adapter can be used in place of the board as a legacy/experimental option (Windows only), through
+[ldnd.exe 0.0.5](https://github.com/unlimitedcoder2/ldnd/releases/tag/0.0.5) ([setup guide](https://gist.github.com/unlimitedcoder2/af2f09694563c6a6cd3d3e9ec45750bd)).
+Only that legacy build works, not the ldnrs revision.
 
 Get it from the [releases](https://github.com/Gr3nSkyDragon/melonDS_Nifi/releases). Setup and settings are in
 [nifi-release/README.txt](./nifi-release/README.txt), which is also in the zip as `README-NiFi.txt`.

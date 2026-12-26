@@ -2,7 +2,7 @@ melonDS_Nifi
 ============
 
 melonDS with a bridge to a retail Nintendo DS over its local wireless (NiFi), through an ESP32-S3 board on this computer's
-USB (Windows and macOS), or a USB Wi-Fi adapter run by ldnd.exe (Windows, no trade has worked with it yet). melonDS hosts, and
+USB (Windows and macOS), or a USB Wi-Fi adapter run by ldnd.exe (Windows, legacy/experimental). melonDS hosts, and
 the retail DS (or a 3DS playing a DS game) joins it. Pokemon Gen 4 and Gen 5 trades with a retail DS have worked; other games
 are untested.
 
@@ -59,12 +59,10 @@ and Gen 4 and Gen 5 do it the opposite way round:
 The other way round, the request times out or ends in a communication error.
 
 
-4. Or: a USB Wi-Fi adapter through ldnd.exe (Windows, experimental)
--------------------------------------------------------------------
-No trade has worked this way yet: the DS sees melonDS's trainer, but its request to talk times out. The ESP32 board is the way
-to trade for now.
-
-The same setup as Azahar-UDS and mGBA-LDN: https://gist.github.com/unlimitedcoder2/af2f09694563c6a6cd3d3e9ec45750bd
+4. Or: a USB Wi-Fi adapter through ldnd.exe (Windows, legacy/experimental)
+--------------------------------------------------------------------------
+ldnd.exe 0.0.5:  https://github.com/unlimitedcoder2/ldnd/releases/tag/0.0.5
+Setup guide (the adapter part, as for Azahar-UDS):  https://gist.github.com/unlimitedcoder2/af2f09694563c6a6cd3d3e9ec45750bd
   - Only the legacy ldnd.exe 0.0.5 works, not the ldnrs revision.
   - Bind the adapter to WinUSB with Zadig (it is then no longer a Wi-Fi adapter for Windows), then start
       ldnd.exe --usb 0E8D:7610 --firmware linux-firmware-20260622
