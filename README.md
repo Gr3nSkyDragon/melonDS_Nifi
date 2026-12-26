@@ -17,6 +17,28 @@ DS emulator, sorta
 The goal is to do things right and fast, akin to blargSNES (but hopefully better). But also to, you know, have a fun challenge :)
 <hr>
 
+# melonDS_Nifi
+
+This fork connects melonDS to a retail Nintendo DS (or a 3DS playing a DS game) over the DS's own local wireless, through an
+ESP32-S3 board on the computer's USB. It runs on Windows and macOS. Pokémon Gen 4 and Gen 5 trades have worked; other games are
+untested. A USB Wi-Fi adapter through `ldnd.exe` (Windows) is experimental, and no trade has worked with it yet.
+
+Get it from the [releases](https://github.com/Gr3nSkyDragon/melonDS_Nifi/releases). Setup and settings are in
+[nifi-release/README.txt](./nifi-release/README.txt), which is also in the zip as `README-NiFi.txt`.
+
+### Who has to talk to whom
+
+| Games | In the Union Room |
+|---|---|
+| **Gen 4**: Diamond, Pearl, Platinum, HeartGold, SoulSilver | The **retail DS must talk to melonDS**. Wait in melonDS. |
+| **Gen 5**: Black, White, Black 2, White 2 | **melonDS must talk to the retail DS**. Wait on the DS, then accept the request there. |
+
+melonDS_Nifi can only **host** the link, never join a retail DS's: a DS that joins has to answer its host within microseconds,
+too fast for a computer behind a USB board. In Gen 4 the player who is talked to hosts; in Gen 5 it is the player who walks up.
+The other way round, the request times out or ends in a communication error.
+
+# melonDS
+
 ## How to use
 
 Firmware boot (not direct boot) requires a BIOS/firmware dump from an original DS or DS Lite.

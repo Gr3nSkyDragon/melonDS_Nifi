@@ -1,0 +1,232 @@
+# melonDS_Nifi's builds: Windows (x64, MSYS2 UCRT64, by build_melonDS_nifi.cmd) and macOS (a universal app, by vcpkg).
+#
+#   push to esp32-nifi, or a pull request against it   builds both; the zips are the run's artifacts
+#   push of a tag v*                                   builds both and makes a DRAFT release with them, with notes from
+#                                                      nifi-release/notes/<tag>.md: publish it from the Releases page once checked
+#
+# The board's firmware and flasher are VC-Adapter's published release, checked against its SHA256SUMS.txt.
+name: melonDS_Nifi
+
+on:
+  push:
+    branches:
+      - esp32-nifi
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - esp32-nifi
+
+permissions:
+  contents: read
+
+env:
+  VC_ADAPTER_RELEASE: v2.1
+  FIRMWARE: esp32-uds-bridge-2.1-uds-esp32s3.bin
+  MELONDS_GIT_BRANCH: ${{ github.ref_name }}
+  MELONDS_GIT_HASH: ${{ github.sha }}
+  MELONDS_BUILD_PROVIDER: GitHub Actions
+
+jobs:
+  firmware:
+    name: Firmware and flasher
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download VC-Adapter's release and check it
+        run: |
+          mkdir firmware && cd firmware
+          for f in SHA256SUMS.txt "$FIRMWARE" uds-esp32-setup.exe; do
+            curl -fsSL --retry 5 --retry-all-errors -O "https://github.com/Gr3nSkyDragon/VC-Adapter/releases/download/$VC_ADAPTER_RELEASE/$f"
+          done
+          grep -F -e "$FIRMWARE" -e uds-esp32-setup.exe SHA256SUMS.txt > wanted.txt
+          test "$(wc -l < wanted.txt)" -eq 2
+          sha256sum -c wanted.txt
+          rm SHA256SUMS.txt wanted.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: firmware
+          path: firmware
+
+  windows:
+    name: Windows x64
+    needs: firmware
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v6
+      - name: Set up MSYS2
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-libarchive
+            mingw-w64-ucrt-x86_64-enet
+            mingw-w64-ucrt-x86_64-zstd
+            mingw-w64-ucrt-x86_64-faad2
+            mingw-w64-ucrt-x86_64-qt6-base
+            mingw-w64-ucrt-x86_64-qt6-multimedia
+            mingw-w64-ucrt-x86_64-qt6-multimedia-ffmpeg
+            mingw-w64-ucrt-x86_64-qt6-svg
+            mingw-w64-ucrt-x86_64-qt6-tools
+      - name: Build
+        shell: cmd
+        env:
+          MSYS2: ${{ steps.msys2.outputs.msys2-location }}
+        run: .\build_melonDS_nifi.cmd nofw
+      - uses: actions/download-artifact@v8
+        with:
+          name: firmware
+          path: build/release-nifi/package/firmware
+      - name: Zip
+        shell: bash
+        run: |
+          cd build/release-nifi/package
+          test -f melonDS.exe && test -f README-NiFi.txt && test -f "firmware/$FIRMWARE"
+          7z a -tzip -mx=9 "$GITHUB_WORKSPACE/melonDS_Nifi-win64.zip" .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: melonDS_Nifi-win64
+          path: melonDS_Nifi-win64.zip
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+    runs-on: macos-26
+    timeout-minutes: 350
+    env:
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg_cache,readwrite
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install dependencies for package building
+        run: |
+          for attempt in 1 2 3; do
+            brew install autoconf automake autoconf-archive libtool python-setuptools && exit 0
+            echo "::warning::brew install failed (attempt $attempt)"
+            sleep $((attempt * 20))
+          done
+          exit 1
+      - name: Set up CMake
+        uses: lukka/get-cmake@latest
+      - name: Restore vcpkg cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg_cache
+          key: nifi-vcpkg-${{ matrix.arch }}-osx-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: nifi-vcpkg-${{ matrix.arch }}-osx-
+      - name: Make the vcpkg cache folder
+        run: mkdir -p vcpkg_cache
+      - name: Set up vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgJsonGlob: vcpkg.json
+
+      # Most failures here are a download that vcpkg could not get. What was built by then is in vcpkg_cache, so another try goes on
+      # from there. A real compile error fails all three, the last two quickly.
+      - name: Build
+        id: build1
+        continue-on-error: true
+        uses: lukka/run-cmake@v10
+        with: &mac-build
+          configurePreset: release-mac-${{ matrix.arch }}
+          buildPreset: release-mac-${{ matrix.arch }}
+          configurePresetAdditionalArgs: "['-DMELONDS_EMBED_BUILD_INFO=ON']"
+      - name: Build (second try)
+        id: build2
+        if: steps.build1.outcome == 'failure'
+        continue-on-error: true
+        uses: lukka/run-cmake@v10
+        with: *mac-build
+      - name: Build (third try)
+        if: steps.build1.outcome == 'failure' && steps.build2.outcome == 'failure'
+        uses: lukka/run-cmake@v10
+        with: *mac-build
+
+      # Kept when the build failed too: a rerun of the job then starts from the packages this one built.
+      - name: Save vcpkg cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg_cache
+          key: nifi-vcpkg-${{ matrix.arch }}-osx-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Pack the app
+        run: |
+          cd "build/release-mac-${{ matrix.arch }}"
+          tar -cf "$GITHUB_WORKSPACE/melonDS-${{ matrix.arch }}.tar" melonDS.app
+      - uses: actions/upload-artifact@v7
+        with:
+          name: app-${{ matrix.arch }}
+          path: melonDS-${{ matrix.arch }}.tar
+
+  macos-universal:
+    name: macOS universal
+    needs: [firmware, macos]
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          name: app-x86_64
+          path: x86_64
+      - uses: actions/download-artifact@v8
+        with:
+          name: app-arm64
+          path: arm64
+      - uses: actions/download-artifact@v8
+        with:
+          name: firmware
+          path: melonDS_Nifi/firmware
+      - name: Join the two and zip
+        run: |
+          tar -xf x86_64/*.tar -C x86_64
+          tar -xf arm64/*.tar -C arm64
+          cp -a arm64/melonDS.app melonDS_Nifi/melonDS.app
+          lipo {x86_64,arm64}/melonDS.app/Contents/MacOS/melonDS -create -output melonDS_Nifi/melonDS.app/Contents/MacOS/melonDS
+          codesign --force --deep -s - melonDS_Nifi/melonDS.app
+          codesign --verify --deep --strict melonDS_Nifi/melonDS.app
+          lipo -info melonDS_Nifi/melonDS.app/Contents/MacOS/melonDS
+          otool -L melonDS_Nifi/melonDS.app/Contents/MacOS/melonDS
+          rm melonDS_Nifi/firmware/uds-esp32-setup.exe
+          cp nifi-release/README.txt melonDS_Nifi/README-NiFi.txt
+          cp LICENSE melonDS_Nifi/LICENSE.txt
+          zip -q -r -y melonDS_Nifi-macOS-universal.zip melonDS_Nifi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: melonDS_Nifi-macOS-universal
+          path: melonDS_Nifi-macOS-universal.zip
+
+  release:
+    name: Draft release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos-universal]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: melonDS_Nifi-*
+          path: assets
+          merge-multiple: true
+      - name: Make the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd assets
+          mv melonDS_Nifi-win64.zip "melonDS_Nifi-$TAG-win64.zip"
+          mv melonDS_Nifi-macOS-universal.zip "melonDS_Nifi-$TAG-macOS-universal.zip"
+          sha256sum ./*.zip | sed 's|\./||' > SHA256SUMS.txt
+          cd ..
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --verify-tag --draft --title "melonDS_Nifi $TAG" --notes-file "nifi-release/notes/$TAG.md"
+          gh release upload "$TAG" assets/* --clobber
