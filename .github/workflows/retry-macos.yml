@@ -1,0 +1,43 @@
+# Starts a melonDS_Nifi run's macOS jobs again when GitHub had no Mac for them, or lost the one it gave: such a job never gets to the
+# retries inside release-nifi.yml. Up to five attempts, ten minutes apart. Jobs that already passed are kept. A job that failed on its
+# own (a compile error, say) or that somebody cancelled is left alone. Runs from the default branch's copy, and only calls the API.
+name: Retry macOS
+
+on:
+  workflow_run:
+    workflows: [melonDS_Nifi]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt < 5
+    runs-on: ubuntu-latest
+    steps:
+      - name: Rerun if a macOS job lost out on its runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select((.name | startswith("macOS")) and (.conclusion == "failure" or .conclusion == "cancelled")) | .id')
+          lost=
+          for job in $jobs; do
+            messages=$(gh api "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[].message')
+            echo "job $job: $messages"
+            if grep -qiE 'not acquired by runner|lost communication|received a shutdown signal|internal error' <<< "$messages"; then
+              lost=1
+            fi
+          done
+          if [ -z "$lost" ]; then
+            echo "No macOS job was lost to its runner: not retrying."
+            exit 0
+          fi
+          sleep 600
+          gh run rerun "$RUN" --failed
+          echo "::notice::attempt $ATTEMPT had no Mac: started attempt $((ATTEMPT + 1))"
