@@ -3,6 +3,8 @@
 #   push to esp32-nifi, or a pull request against it   builds both; the zips are the run's artifacts
 #   push of a tag v*                                   builds both and makes a DRAFT release with them, with notes from
 #                                                      nifi-release/notes/<tag>.md: publish it from the Releases page once checked
+#                                                      (never tag a commit whose message has the skip-ci mark: GitHub
+#                                                      skips the tag's run too)
 #
 # The board's firmware and flasher are VC-Adapter's published release, checked against its SHA256SUMS.txt.
 name: melonDS_Nifi
