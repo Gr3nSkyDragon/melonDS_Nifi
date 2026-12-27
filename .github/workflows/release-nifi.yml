@@ -1,4 +1,4 @@
-# melonDS_Nifi's builds: Windows (x64, MSYS2 UCRT64, by build_melonDS_nifi.cmd) and macOS (a universal app, by vcpkg).
+# melonDS_Nifi's builds: Windows (x64, MSYS2 UCRT64, by build_melonDS_nifi.cmd) and macOS (arm64 and x86_64 apps, by vcpkg).
 #
 #   push to esp32-nifi                                 builds Windows; the zip is the run's artifact
 #   a pull request against it, or Run workflow         builds both
@@ -7,8 +7,7 @@
 #                                                      (never tag a commit whose message has the skip-ci mark: GitHub
 #                                                      skips the tag's run too)
 #
-# macOS is one job from start to end: GitHub often has no Mac free, and every further job is another wait for one. A run's second,
-# fourth... attempts (retry-macos.yml starts them) ask for an Intel Mac, which GitHub has a queue of its own for.
+# The two Macs are independent jobs, each with its own zip: one that gets no runner is run again alone.
 #
 # The board's firmware and flasher are VC-Adapter's published release, checked against its SHA256SUMS.txt.
 name: melonDS_Nifi
@@ -102,11 +101,16 @@ jobs:
           path: melonDS_Nifi-win64.zip
 
   macos:
-    name: macOS universal
+    name: macOS ${{ matrix.arch }}
     if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')
     needs: firmware
-    runs-on: ${{ fromJSON('{"2":"macos-26-intel","4":"macos-26-intel","6":"macos-26-intel","8":"macos-26-intel"}')[github.run_attempt] || 'macos-latest' }}
-    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    # The vcpkg caches were made on this runner; another one would compile Qt again.
+    runs-on: macos-26
+    timeout-minutes: 90
     env:
       VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg_cache,readwrite
     steps:
@@ -122,25 +126,11 @@ jobs:
       - name: Set up CMake
         uses: lukka/get-cmake@latest
       - name: Restore vcpkg cache
-        id: cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}/vcpkg_cache
-          key: nifi-vcpkg-universal-${{ runner.arch }}-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: nifi-vcpkg-universal-${{ runner.arch }}-
-      # The caches of when each architecture was a job of its own.
-      - name: Restore the x86_64 cache
-        if: steps.cache.outputs.cache-matched-key == ''
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ github.workspace }}/vcpkg_cache
-          key: nifi-vcpkg-x86_64-osx-
-      - name: Restore the arm64 cache
-        if: steps.cache.outputs.cache-matched-key == ''
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ github.workspace }}/vcpkg_cache
-          key: nifi-vcpkg-arm64-osx-
+          key: nifi-vcpkg-${{ matrix.arch }}-osx-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: nifi-vcpkg-${{ matrix.arch }}-osx-
       - name: Make the vcpkg cache folder
         run: mkdir -p vcpkg_cache
       - name: Set up vcpkg
@@ -150,9 +140,9 @@ jobs:
 
       # Most failures here are a download that vcpkg could not get. What was built by then is in vcpkg_cache, so another try goes on
       # from there. A real compile error fails all three, the last two quickly.
-      - name: Build both architectures
+      - name: Build
         run: |
-          for arch in arm64 x86_64; do
+          for arch in ${{ matrix.arch }}; do
             built=
             for attempt in 1 2 3; do
               echo "::group::$arch, attempt $attempt"
@@ -173,28 +163,27 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ github.workspace }}/vcpkg_cache
-          key: nifi-vcpkg-universal-${{ runner.arch }}-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: nifi-vcpkg-${{ matrix.arch }}-osx-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/download-artifact@v8
         with:
           name: firmware
           path: melonDS_Nifi/firmware
-      - name: Join the two and zip
+      - name: Zip
         run: |
           app=melonDS_Nifi/melonDS.app
-          cp -a build/release-mac-arm64/melonDS.app "$app"
-          lipo build/release-mac-{x86_64,arm64}/melonDS.app/Contents/MacOS/melonDS -create -output "$app/Contents/MacOS/melonDS"
+          cp -a build/release-mac-${{ matrix.arch }}/melonDS.app "$app"
           codesign --force --deep -s - "$app"
           codesign --verify --deep --strict "$app"
-          lipo "$app/Contents/MacOS/melonDS" -verify_arch x86_64 arm64
+          lipo "$app/Contents/MacOS/melonDS" -verify_arch ${{ matrix.arch }}
           otool -L "$app/Contents/MacOS/melonDS"
           rm melonDS_Nifi/firmware/uds-esp32-setup.exe
           cp nifi-release/README.txt melonDS_Nifi/README-NiFi.txt
           cp LICENSE melonDS_Nifi/LICENSE.txt
-          zip -q -r -y melonDS_Nifi-macOS-universal.zip melonDS_Nifi
+          zip -q -r -y melonDS_Nifi-macOS-${{ matrix.arch }}.zip melonDS_Nifi
       - uses: actions/upload-artifact@v7
         with:
-          name: melonDS_Nifi-macOS-universal
-          path: melonDS_Nifi-macOS-universal.zip
+          name: melonDS_Nifi-macOS-${{ matrix.arch }}
+          path: melonDS_Nifi-macOS-${{ matrix.arch }}.zip
 
   release:
     name: Draft release
@@ -217,7 +206,8 @@ jobs:
         run: |
           cd assets
           mv melonDS_Nifi-win64.zip "melonDS_Nifi-$TAG-win64.zip"
-          mv melonDS_Nifi-macOS-universal.zip "melonDS_Nifi-$TAG-macOS-universal.zip"
+          mv melonDS_Nifi-macOS-arm64.zip "melonDS_Nifi-$TAG-macOS-arm64.zip"
+          mv melonDS_Nifi-macOS-x86_64.zip "melonDS_Nifi-$TAG-macOS-x86_64.zip"
           sha256sum ./*.zip | sed 's|\./||' > SHA256SUMS.txt
           cd ..
           gh release view "$TAG" >/dev/null 2>&1 || \

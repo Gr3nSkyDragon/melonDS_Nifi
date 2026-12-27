@@ -1,6 +1,6 @@
 # Starts a melonDS_Nifi run's macOS jobs again when GitHub had no Mac for them, or lost the one it gave: such a job never gets to the
 # retries inside release-nifi.yml. Up to eight attempts, two minutes apart (GitHub
-# itself looks for a Mac for 15 minutes each time), every other one on an Intel Mac. Jobs that already passed are kept. A job that failed on its
+# itself looks for a Mac for 15 minutes each time). Jobs that already passed are kept. A job that failed on its
 # own (a compile error, say) or that somebody cancelled is left alone. Runs from the default branch's copy, and only calls the API.
 name: Retry macOS
 
@@ -31,7 +31,7 @@ jobs:
           for job in $jobs; do
             messages=$(gh api "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[].message')
             echo "job $job: $messages"
-            if grep -qiE 'not acquired by runner|lost communication|received a shutdown signal|internal error|exceeded the maximum execution time' <<< "$messages"; then
+            if grep -qiE 'not acquired by runner|lost communication|received a shutdown signal|internal error' <<< "$messages"; then
               lost=1
             fi
           done
