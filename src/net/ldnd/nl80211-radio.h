@@ -64,7 +64,10 @@ public:
 
     // The ACK shell, beaconing `beacon` (a whole beacon MPDU, without FCS) every interval it gives, on `channel`.
     bool StartAp(const uint8_t mac[6], uint8_t channel, const uint8_t* beacon, size_t length);
+    // The next beacons' content; the interval stays the one the AP started with.
     bool UpdateBeacon(const uint8_t* beacon, size_t length);
+    // The AP's basic rates 1 and 2 Mbps, a DS's only ones. rtl8xxxu acknowledges at 1 Mbps alone until it is told.
+    bool SetDsBasicRates();
     void StopAp();
     bool ApUp() const { return ApStarted; }
 
@@ -103,6 +106,7 @@ private:
     uint8_t PhysMac[6] = {};
     uint32_t MonIndex = 0, ApIndex = 0;
     uint8_t ApMac[6] = {};
+    uint16_t ApInterval = 100;
     bool ApIfaceUp = false;
     std::atomic<bool> ApStarted{false};
 };

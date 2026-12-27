@@ -46,9 +46,9 @@ constexpr uint16_t kRtmNewLink = 16;
 constexpr uint32_t kIffUp = 1;
 
 constexpr uint8_t kCmdGetInterface = 5, kCmdNewInterface = 7, kCmdDelInterface = 8, kCmdSetBeacon = 14, kCmdStartAp = 15,
-                  kCmdStopAp = 16, kCmdSetChannel = 65;
+                  kCmdStopAp = 16, kCmdSetBss = 25, kCmdSetChannel = 65;
 constexpr uint16_t kAttrWiphy = 1, kAttrIfIndex = 3, kAttrIfName = 4, kAttrIfType = 5, kAttrMac = 6, kAttrBeaconInterval = 12,
-                   kAttrDtimPeriod = 13, kAttrBeaconHead = 14, kAttrBeaconTail = 15, kAttrMntrFlags = 23, kAttrWiphyFreq = 38,
+                   kAttrDtimPeriod = 13, kAttrBeaconHead = 14, kAttrBeaconTail = 15, kAttrMntrFlags = 23, kAttrBssBasicRates = 36, kAttrWiphyFreq = 38,
                    kAttrSsid = 52, kAttrAuthType = 53, kAttrSocketOwner = 204;
 constexpr uint32_t kIfTypeAp = 3, kIfTypeMonitor = 6;
 constexpr uint16_t kMntrFlagOtherBss = 4;
@@ -507,8 +507,19 @@ bool Radio::StartAp(const uint8_t mac[6], uint8_t channel, const uint8_t* beacon
         LastError = why;
         return false;
     }
+    ApInterval = parts.interval;
     ApStarted = true;
     return true;
+}
+
+bool Radio::SetDsBasicRates()
+{
+    if (!ApStarted) return false;
+    const uint8_t rates[2] = {2, 4}; // 500 kbps units
+    std::vector<uint8_t> attrs;
+    Attr32(attrs, kAttrIfIndex, ApIndex);
+    Attr(attrs, kAttrBssBasicRates, rates, sizeof(rates));
+    return GenlRequest(kCmdSetBss, attrs, 0, "setting the basic rates (SET_BSS)");
 }
 
 bool Radio::UpdateBeacon(const uint8_t* beacon, size_t length)
@@ -516,6 +527,8 @@ bool Radio::UpdateBeacon(const uint8_t* beacon, size_t length)
     if (!ApStarted) return false;
     BeaconParts parts;
     if (!SplitBeacon(beacon, length, parts)) return Fail("melonDS's beacon is too short");
+    parts.head[32] = (uint8_t)ApInterval;
+    parts.head[33] = (uint8_t)(ApInterval >> 8);
     std::vector<uint8_t> attrs;
     Attr32(attrs, kAttrIfIndex, ApIndex);
     Attr(attrs, kAttrBeaconHead, parts.head.data(), parts.head.size());

@@ -69,7 +69,9 @@ Setup guide (the adapter part, as for Azahar-UDS):  https://gist.github.com/unli
     with your adapter's USB id and linux-firmware folder, and wait until it says it is ready.
   - In melonDS, Config > Wifi settings: choose "A USB Wi-Fi adapter through ldnd.exe" and press OK.
   - Only one program can use ldnd.exe at a time: close Azahar or mGBA first.
-melonDS's room goes out as the adapter's own access point (so the adapter acknowledges the DS's join in hardware), and each
+  - The retail DS has to join melonDS, as with the board: in a Gen 4 Union Room, talk to melonDS from the DS.
+The adapter runs an access point on channel 7 for as long as melonDS plays (so it acknowledges the DS's join in hardware), which
+carries melonDS's room whenever the game hosts, whatever channel the game thinks it is on. Each
 CMD goes out with its MP ACK right behind it. If melonDS cannot reach ldnd.exe it says so and tries again every 3 seconds.
 
 
@@ -79,12 +81,14 @@ Environment variables, set before starting melonDS:
   MELONDS_NIFI_ESP32        the board's port (COM5, /dev/cu.usbmodem101), or auto: turns the ESP32 board on whatever the Wifi settings say
   MELONDS_NIFI_LDND         1: turns the USB Wi-Fi adapter (ldnd.exe) on whatever the Wifi settings say
   MELONDS_NIFI_LDND_ACK     with the adapter: with-cmd (default), melonds (melonDS's own MP ACK, later) or none
-  MELONDS_NIFI_LDND_BEACON  with the adapter: inject sends melonDS's beacons itself, with no access point (and no 802.11 ACKs)
+  MELONDS_NIFI_LDND_BEACON  with the adapter: inject sends melonDS's beacons itself, with no access point (and no 802.11 ACKs).
+                            Leave it unset: Realtek adapters send and hear nothing that way
   MELONDS_NIFI_REPLY_TIMEOUT  how many ms melonDS waits for the DS's reply to each CMD (board 30, adapter 15)
   MELONDS_NIFI_ACK          reply (default), optimistic or pessimistic: when the board sends the ACK after a CMD
   MELONDS_NIFI_ACK_DELAY    the ACK's fallback (reply) or its time (the others), in microseconds
   MELONDS_NIFI_QUICK_AUTH   1 (default): the board answers the DS's authentication itself; 0: melonDS does
-  MELONDS_NIFI_CHANNEL      1 to 13: the Wi-Fi channel the board uses, whatever melonDS picks. Worth a try if trades drop
+  MELONDS_NIFI_CHANNEL      1 to 13: the Wi-Fi channel the board uses, whatever melonDS picks. Worth a try if trades drop.
+                            The adapter's is 7 unless this says 1 (most adapters refuse 13)
   MELONDS_NIFI_TSF          -1 (default): the Gen 5 beacon timing for Gen 5 games only; 0: never
   MELONDS_NIFI_LOG_DIR      where the bridge writes its log and a pcap per session (default: nifi-logs; the adapter's are
                             nifi-usb-*)

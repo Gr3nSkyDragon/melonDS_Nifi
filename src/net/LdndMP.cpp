@@ -41,6 +41,9 @@ const u8 kMpAck[6] = {0x03, 0x09, 0xBF, 0x00, 0x00, 0x03};
 const u8 kMpReply[6] = {0x03, 0x09, 0xBF, 0x00, 0x00, 0x10};
 constexpr int kReplySlot = 1024; // melonDS's MPClientReplies: one per AID
 constexpr int kOpenRetryMs = 3000;
+constexpr int kApRetryMs = 5000;
+constexpr int kClientHoldMs = 300;
+constexpr u8 kFallbackChannels[2] = {7, 1};
 
 bool MacEqual(const u8* a, const u8* b) { return std::memcmp(a, b, 6) == 0; }
 
@@ -60,6 +63,11 @@ int EnvInt(const char* name, int fallback)
 double MsSince(std::chrono::steady_clock::time_point t)
 {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+}
+
+s64 NowMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 // A melonDS frame: 12-byte header (rate at 8, channel at 9, frame length at 10), then the MPDU and its FCS.
@@ -96,6 +104,24 @@ bool IsDownloadPlayBeacon(const u8* mpdu, int length)
     return false;
 }
 
+// The DS Parameter Set element (tag 3) of a beacon or probe response: the channel the adapter is really on.
+void Retune(std::vector<u8>& frame, u8 channel)
+{
+    for (size_t i = 36; i + 2 <= frame.size() && i + 2 + frame[i + 1] <= frame.size(); i += 2 + frame[i + 1])
+        if (frame[i] == 3 && frame[i + 1] == 1) frame[i + 2] = channel;
+}
+
+// What the ACK shell beacons while the game is not hosting: another BSSID and no Nintendo element, nothing a DS can take for the
+// room or join.
+std::vector<u8> IdleBeacon(const std::vector<u8>& room)
+{
+    std::vector<u8> idle(room.begin(), room.begin() + 36);
+    idle[10] = idle[16] = room[10] ^ 0x02; // locally administered
+    for (size_t i = 36; i + 2 <= room.size() && i + 2 + room[i + 1] <= room.size(); i += 2 + room[i + 1])
+        if (room[i] != 0xDD) idle.insert(idle.end(), room.begin() + i, room.begin() + i + 2 + room[i + 1]);
+    return idle;
+}
+
 }
 
 LdndMP::LdndMP() noexcept
@@ -115,7 +141,7 @@ LdndMP::LdndMP() noexcept
     QuickAuth = EnvInt("MELONDS_NIFI_QUICK_AUTH", 1) != 0;
     QuickAssoc = EnvInt("MELONDS_NIFI_QUICK_ASSOC", -1);
     const int channel = EnvInt("MELONDS_NIFI_CHANNEL", 0);
-    if (channel >= 1 && channel <= 13) ChannelOverride = (u8)channel;
+    if (channel >= 1 && channel <= 13) AirChannel = (u8)channel;
 }
 
 LdndMP::~LdndMP() noexcept
@@ -206,7 +232,7 @@ void LdndMP::Start()
             Ack == AckMode::WithCmd ? "right behind each CMD, every client heard" : Ack == AckMode::MelonDS ? "melonDS's own" : "none",
             AckCountFromMelonDS ? "melonDS's, first " : "", AckCount, ReplyTimeoutMs, QuickAuth ? "on" : "off",
             QuickAssoc == 0 ? "off" : QuickAssoc > 0 ? "every host" : "Download Play hosts");
-    if (ChannelOverride) LogLine("channel override: the adapter hosts on channel %u (MELONDS_NIFI_CHANNEL)", ChannelOverride);
+    LogLine("the adapter stays on channel %u (MELONDS_NIFI_CHANNEL changes it)", AirChannel.load());
     LastReport = std::chrono::steady_clock::now();
     Running = true;
     Control = std::thread([this] { ControlLoop(); });
@@ -240,19 +266,48 @@ void LdndMP::Stop()
 
 bool LdndMP::OpenRadio()
 {
-    u8 channel;
-    {
-        std::lock_guard<std::mutex> lock(CtlLock);
-        channel = AirChannel(LatestChannel ? LatestChannel : 1);
-    }
+    const u8 channel = AirChannel;
     if (!Rf.Open(PipePath, channel, [this](const u8* mpdu, size_t length, u8 rate, bool bad) { OnFrame(mpdu, length, rate, bad); }))
         return false;
-    MonitorChannel = channel;
-    ApFailed = false;
-    ApChannel = 0;
+    InjectBeacons = !UseAp;
+    RoomOnAir = false;
+    NextApTry = {};
     Log(LogLevel::Info, "USB Wi-Fi NiFi: ldnd ready, adapter %s, channel %u\n", Rf.Describe().c_str(), channel);
     LogLine("ldnd ready: adapter %s, monitor on channel %u", Rf.Describe().c_str(), channel);
     return true;
+}
+
+bool LdndMP::StartShell(const std::vector<u8>& beacon, u16 tu)
+{
+    // The channel asked for, then the ones no adapter refuses.
+    const u8 wanted = AirChannel;
+    std::vector<u8> channels = {wanted};
+    for (u8 c : kFallbackChannels)
+        if (c != wanted) channels.push_back(c);
+    const u8* mac = beacon.data() + 10;
+    for (u8 channel : channels)
+    {
+        std::vector<u8> tuned = beacon;
+        Retune(tuned, channel);
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!Rf.StartAp(mac, channel, tuned.data(), tuned.size()))
+        {
+            Log(LogLevel::Warn, "USB Wi-Fi NiFi: cannot host on channel %u: %s\n", channel, Rf.Error().c_str());
+            LogLine("ACK shell refused on channel %u: %s", channel, Rf.Error().c_str());
+            continue;
+        }
+        AirChannel = channel;
+        std::memcpy(ApMac, mac, 6);
+        const double up = MsSince(t0);
+        if (!Rf.SetDsBasicRates()) LogLine("ACKs at the adapter's default rates: %s", Rf.Error().c_str());
+        Log(LogLevel::Info, "USB Wi-Fi NiFi: hosting as %02X:%02X:%02X:%02X:%02X:%02X on channel %u, beacon every %u TU\n", mac[0], mac[1],
+            mac[2], mac[3], mac[4], mac[5], channel, tu);
+        LogLine("ACK shell up in %.1f ms, and stays up: %02X:%02X:%02X:%02X:%02X:%02X on channel %u, beacon every %u TU (the "
+                "adapter's)",
+                up, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], channel, tu);
+        return true;
+    }
+    return false;
 }
 
 void LdndMP::ControlLoop()
@@ -288,14 +343,12 @@ void LdndMP::ControlLoop()
             Log(LogLevel::Error, "USB Wi-Fi NiFi: lost ldnd: %s\n", Rf.Error().c_str());
             LogLine("lost ldnd: %s", Rf.Error().c_str());
             Ready = false;
-            InjectBeacons = !UseAp;
             Rf.Close();
             nextOpen = now + std::chrono::milliseconds(kOpenRetryMs);
             continue;
         }
 
         std::vector<u8> beacon;
-        u8 channel;
         bool dirty;
         std::chrono::steady_clock::time_point lastAt;
         u16 tu;
@@ -306,81 +359,62 @@ void LdndMP::ControlLoop()
             dirty = BeaconDirty;
             BeaconDirty = false;
             beacon = LatestBeacon;
-            channel = AirChannel(LatestChannel);
             lastAt = LastBeaconAt;
             tu = BeaconTu;
         }
         if (!Ready || beacon.size() < 36) continue;
 
-        // melonDS's host stopped beaconing (scanning between Union Room bursts, or closed): the room is off the air with it.
-        const bool fresh = std::chrono::steady_clock::now() - lastAt <= std::chrono::microseconds((u64)tu * 1024 * 2 + 100000);
-        const u8* mac = beacon.data() + 10;
+        if (!UseAp) continue; // injected by SendPacket
 
-        if (ApFailed && !MacEqual(mac, ApMac))
+        // melonDS's host stopped beaconing (scanning between Union Room bursts, or closed): the room is off the air with it, but
+        // the ACK shell stays. Starting it takes longer than a whole burst.
+        const bool live = std::chrono::steady_clock::now() - lastAt <= std::chrono::microseconds((u64)tu * 1024 * 3 / 2) ||
+                          NowMs() - LastClientMs <= kClientHoldMs;
+
+        if (Rf.ApUp() && !MacEqual(beacon.data() + 10, ApMac))
         {
-            // A new host: the ACK shell gets another try.
-            ApFailed = false;
-            InjectBeacons = !UseAp;
+            LogLine("another host MAC: ACK shell restarted");
+            Rf.StopAp();
         }
-        if (!UseAp || ApFailed)
+        if (!Rf.ApUp())
         {
-            if (fresh && channel != MonitorChannel)
+            if (!live || std::chrono::steady_clock::now() < NextApTry) continue;
+            if (StartShell(beacon, tu))
             {
-                if (Rf.SetChannel(channel))
-                {
-                    LogLine("channel %u -> %u", MonitorChannel, channel);
-                    MonitorChannel = channel;
-                }
-                else
-                    LogLine("channel %u: %s", channel, Rf.Error().c_str());
+                InjectBeacons = false;
+                RoomOnAir = true;
+                RoomBursts++;
+                BeaconUpdateFailures = 0;
+                continue;
             }
+            NextApTry = std::chrono::steady_clock::now() + std::chrono::milliseconds(kApRetryMs);
+            if (!InjectBeacons)
+                LogLine("no ACK shell: melonDS's beacons injected instead, no 802.11 ACKs (trying again every %d s)", kApRetryMs / 1000);
+            InjectBeacons = true;
+            Rf.SetChannel(AirChannel);
             continue;
         }
 
-        if (Rf.ApUp())
-        {
-            if (!fresh)
-            {
-                Rf.StopAp();
-                MonitorChannel = ApChannel;
-                LogLine("melonDS stopped beaconing: ACK shell stopped");
-                continue;
-            }
-            if (MacEqual(mac, ApMac) && channel == ApChannel && tu == ApTu)
-            {
-                if (dirty)
-                {
-                    BeaconUpdates++;
-                    if (!Rf.UpdateBeacon(beacon.data(), beacon.size()) && BeaconUpdateFailures++ < 5)
-                        LogLine("beacon update: %s", Rf.Error().c_str());
-                }
-                continue;
-            }
-            LogLine("host, channel or beacon interval changed: ACK shell restarted");
-        }
-        if (!fresh) continue;
-
+        if (live ? (!dirty && RoomOnAir) : !RoomOnAir) continue;
+        if (live) Retune(beacon, AirChannel);
+        else beacon = IdleBeacon(beacon);
         const auto t0 = std::chrono::steady_clock::now();
-        if (Rf.StartAp(mac, channel, beacon.data(), beacon.size()))
+        if (Rf.UpdateBeacon(beacon.data(), beacon.size()))
         {
-            std::memcpy(ApMac, mac, 6);
-            ApChannel = channel;
-            ApTu = tu;
-            Log(LogLevel::Info, "USB Wi-Fi NiFi: hosting as %02X:%02X:%02X:%02X:%02X:%02X on channel %u, beacon every %u TU\n", mac[0],
-                mac[1], mac[2], mac[3], mac[4], mac[5], channel, tu);
-            LogLine("ACK shell up in %.1f ms: hosting as %02X:%02X:%02X:%02X:%02X:%02X on channel %u, beacon every %u TU (the "
-                    "adapter's)",
-                    MsSince(t0), mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], channel, tu);
+            BeaconUpdates++;
+            BeaconUpdateFailures = 0;
+            BeaconUpdateMsMax = std::max(BeaconUpdateMsMax, MsSince(t0));
+            if (live && !RoomOnAir) RoomBursts++;
+            RoomOnAir = live;
         }
         else
         {
-            std::memcpy(ApMac, mac, 6);
-            ApFailed = true;
-            InjectBeacons = true;
-            Log(LogLevel::Warn, "USB Wi-Fi NiFi: no ACK shell (%s): beacons injected, and the DS's joins get no 802.11 ACKs\n",
-                Rf.Error().c_str());
-            LogLine("ACK shell refused: %s; melonDS's beacons injected instead, no 802.11 ACKs for this host", Rf.Error().c_str());
-            if (channel != MonitorChannel && Rf.SetChannel(channel)) MonitorChannel = channel;
+            LogLine("beacon update: %s", Rf.Error().c_str());
+            if (++BeaconUpdateFailures >= 3)
+            {
+                LogLine("ACK shell restarted");
+                Rf.StopAp();
+            }
         }
     }
     Ready = false;
@@ -399,8 +433,9 @@ void LdndMP::Process()
         "dropped; %u frames in, %u out; %u beacon updates\n",
         CmdsSent, RepliesHeard, RepliesMissed, avg, ReplyMsMax, LateReplies, FramesIn, FramesOut, BeaconUpdates);
     LogLine("status: %u CMDs, %u answered, %u not; first reply avg %.2f max %.2f ms; %u late; %u frames in, %u out; %u beacon "
-            "updates; %u sends failed",
-            CmdsSent, RepliesHeard, RepliesMissed, avg, ReplyMsMax, LateReplies, FramesIn, FramesOut, BeaconUpdates, InjectFailures);
+            "updates, %.1f ms at most; the room on air %u times; %u sends failed",
+            CmdsSent, RepliesHeard, RepliesMissed, avg, ReplyMsMax, LateReplies, FramesIn, FramesOut, BeaconUpdates,
+            BeaconUpdateMsMax, RoomBursts, InjectFailures);
     ReplyMsTotal = 0;
     ReplyMsMax = 0;
     ReplyTimings = 0;
@@ -414,12 +449,10 @@ int LdndMP::SendPacket(int inst, u8* data, int len, u64 timestamp)
     if (!Ready || !ParseFrame(data, len, f)) return 0;
     const u16 fc = f.mpdu[0] | (f.mpdu[1] << 8);
     std::vector<u8> retuned;
-    if (ChannelOverride && ((fc & 0x00FC) == 0x0080 || (fc & 0x00FC) == 0x0050) && f.length >= 36)
+    if (((fc & 0x00FC) == 0x0080 || (fc & 0x00FC) == 0x0050) && f.length >= 36)
     {
-        // The DS Parameter Set element (tag 3) of a beacon or probe response: the channel the adapter is really on.
         retuned.assign(f.mpdu, f.mpdu + f.length);
-        for (int i = 36; i + 2 <= f.length && i + 2 + retuned[i + 1] <= f.length; i += 2 + retuned[i + 1])
-            if (retuned[i] == 3 && retuned[i + 1] == 1) retuned[i + 2] = ChannelOverride;
+        Retune(retuned, AirChannel);
         f.mpdu = retuned.data();
     }
 
@@ -443,7 +476,6 @@ int LdndMP::SendPacket(int inst, u8* data, int len, u64 timestamp)
         {
             std::lock_guard<std::mutex> lock(CtlLock);
             LatestBeacon.assign(f.mpdu, f.mpdu + f.length);
-            LatestChannel = f.channel;
             LastBeaconAt = std::chrono::steady_clock::now();
             BeaconTu = tu;
             BeaconDirty = true;
@@ -455,6 +487,14 @@ int LdndMP::SendPacket(int inst, u8* data, int len, u64 timestamp)
             PcapFrame(f.mpdu, f.length);
         }
         return len;
+    }
+
+    if ((fc & 0x00FC) == 0x00B0 && f.length >= 30 && (f.mpdu[26] | (f.mpdu[27] << 8)) == 1)
+    {
+        Log(LogLevel::Warn, "USB Wi-Fi NiFi: the game is joining the DS, which cannot work: the DS has to join the game\n");
+        LogLine("melonDS is joining %02X:%02X:%02X:%02X:%02X:%02X: not possible (its replies would come too late). The other side has to "
+                "start: in a Gen 4 Union Room, the retail DS talks to melonDS",
+                f.mpdu[4], f.mpdu[5], f.mpdu[6], f.mpdu[7], f.mpdu[8], f.mpdu[9]);
     }
 
     {
@@ -546,6 +586,7 @@ int LdndMP::SendCmd(int inst, u8* data, int len, u64 timestamp)
         CmdSeq = (u16)((f.mpdu[22] | (f.mpdu[23] << 8)) >> 4);
         CmdSentAt = std::chrono::steady_clock::now();
         FirstReplyAt = {};
+        if (!ClientAid.empty()) LastClientMs = NowMs();
     }
     const u8 rate = AirRate(f.rate);
     bool ok = Rf.Inject(f.mpdu, f.length, rate, true);
@@ -663,6 +704,7 @@ void LdndMP::OnFrame(const u8* m, size_t length, u8 rate, bool badFcs)
     }
     if (hosting && MacEqual(m + 10, host)) return; // ours, heard back
     PcapFrame(m, length);
+    if (hosting && !(m[4] & 1) && !MacEqual(m + 4, host)) return; // the neighbours' traffic: melonDS has no use for it
 
     // As melonDS takes it: 12-byte header (rate, channel, frame length with the FCS), then the frame and a blank FCS.
     std::vector<u8> packet(12 + length + 4, 0);
@@ -731,6 +773,12 @@ void LdndMP::OnFrame(const u8* m, size_t length, u8 rate, bool badFcs)
 void LdndMP::QuickAuthenticate(const u8* request)
 {
     // The answer an open-system host always gives: transaction 2, status 0. From the host's address, at 2 Mbps.
+    LastClientMs = NowMs();
+    double sinceBeacon;
+    {
+        std::lock_guard<std::mutex> lock(CtlLock);
+        sinceBeacon = MsSince(LastBeaconAt);
+    }
     u8 frame[30] = {};
     {
         std::lock_guard<std::mutex> lock(QueueLock);
@@ -746,14 +794,16 @@ void LdndMP::QuickAuthenticate(const u8* request)
     }
     if (!Rf.Inject(frame, sizeof(frame), 4, false)) InjectFailures++;
     PcapFrame(frame, sizeof(frame));
-    LogLine("quick authentication: answered %02X:%02X:%02X:%02X:%02X:%02X", request[10], request[11], request[12], request[13],
-            request[14], request[15]);
+    LogLine("quick authentication: answered %02X:%02X:%02X:%02X:%02X:%02X, %.0f ms after melonDS's last beacon%s", request[10],
+            request[11], request[12], request[13], request[14], request[15], sinceBeacon,
+            (request[1] & 0x08) ? " (a retry: the DS heard no ACK)" : "");
 }
 
 void LdndMP::QuickAssociate(const u8* request)
 {
     // What a DS host answers: capability 0x0021, status 0, the client's AID with the top two bits set, and the 1 and 2 Mbps
     // rates. The AID: the one this client has already, else the lowest free one.
+    LastClientMs = NowMs();
     u8 frame[34] = {};
     u16 aid = 0;
     {
