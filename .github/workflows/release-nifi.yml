@@ -1,10 +1,14 @@
 # melonDS_Nifi's builds: Windows (x64, MSYS2 UCRT64, by build_melonDS_nifi.cmd) and macOS (a universal app, by vcpkg).
 #
-#   push to esp32-nifi, or a pull request against it   builds both; the zips are the run's artifacts
+#   push to esp32-nifi                                 builds Windows; the zip is the run's artifact
+#   a pull request against it, or Run workflow         builds both
 #   push of a tag v*                                   builds both and makes a DRAFT release with them, with notes from
 #                                                      nifi-release/notes/<tag>.md: publish it from the Releases page once checked
 #                                                      (never tag a commit whose message has the skip-ci mark: GitHub
 #                                                      skips the tag's run too)
+#
+# macOS is one job from start to end: GitHub often has no Mac free, and every further job is another wait for one. A run's second,
+# fourth... attempts (retry-macos.yml starts them) ask for an Intel Mac, which GitHub has a queue of its own for.
 #
 # The board's firmware and flasher are VC-Adapter's published release, checked against its SHA256SUMS.txt.
 name: melonDS_Nifi
@@ -18,6 +22,7 @@ on:
   pull_request:
     branches:
       - esp32-nifi
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -97,13 +102,11 @@ jobs:
           path: melonDS_Nifi-win64.zip
 
   macos:
-    name: macOS ${{ matrix.arch }}
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [x86_64, arm64]
-    runs-on: macos-26
-    timeout-minutes: 350
+    name: macOS universal
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')
+    needs: firmware
+    runs-on: ${{ fromJSON('{"2":"macos-26-intel","4":"macos-26-intel","6":"macos-26-intel","8":"macos-26-intel"}')[github.run_attempt] || 'macos-latest' }}
+    timeout-minutes: 180
     env:
       VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg_cache,readwrite
     steps:
@@ -119,11 +122,25 @@ jobs:
       - name: Set up CMake
         uses: lukka/get-cmake@latest
       - name: Restore vcpkg cache
+        id: cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}/vcpkg_cache
-          key: nifi-vcpkg-${{ matrix.arch }}-osx-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: nifi-vcpkg-${{ matrix.arch }}-osx-
+          key: nifi-vcpkg-universal-${{ runner.arch }}-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: nifi-vcpkg-universal-${{ runner.arch }}-
+      # The caches of when each architecture was a job of its own.
+      - name: Restore the x86_64 cache
+        if: steps.cache.outputs.cache-matched-key == ''
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg_cache
+          key: nifi-vcpkg-x86_64-osx-
+      - name: Restore the arm64 cache
+        if: steps.cache.outputs.cache-matched-key == ''
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg_cache
+          key: nifi-vcpkg-arm64-osx-
       - name: Make the vcpkg cache folder
         run: mkdir -p vcpkg_cache
       - name: Set up vcpkg
@@ -133,69 +150,43 @@ jobs:
 
       # Most failures here are a download that vcpkg could not get. What was built by then is in vcpkg_cache, so another try goes on
       # from there. A real compile error fails all three, the last two quickly.
-      - name: Build
-        id: build1
-        continue-on-error: true
-        uses: lukka/run-cmake@v10
-        with: &mac-build
-          configurePreset: release-mac-${{ matrix.arch }}
-          buildPreset: release-mac-${{ matrix.arch }}
-          configurePresetAdditionalArgs: "['-DMELONDS_EMBED_BUILD_INFO=ON']"
-      - name: Build (second try)
-        id: build2
-        if: steps.build1.outcome == 'failure'
-        continue-on-error: true
-        uses: lukka/run-cmake@v10
-        with: *mac-build
-      - name: Build (third try)
-        if: steps.build1.outcome == 'failure' && steps.build2.outcome == 'failure'
-        uses: lukka/run-cmake@v10
-        with: *mac-build
+      - name: Build both architectures
+        run: |
+          for arch in arm64 x86_64; do
+            built=
+            for attempt in 1 2 3; do
+              echo "::group::$arch, attempt $attempt"
+              if cmake --preset "release-mac-$arch" -DMELONDS_EMBED_BUILD_INFO=ON && cmake --build --preset "release-mac-$arch"; then
+                built=1
+              fi
+              echo "::endgroup::"
+              if [ -n "$built" ]; then break; fi
+              echo "::warning::the $arch build failed (attempt $attempt)"
+              sleep 20
+            done
+            if [ -z "$built" ]; then exit 1; fi
+          done
 
-      # Kept when the build failed too: a rerun of the job then starts from the packages this one built.
+      # Kept when the build failed too: another attempt then starts from the packages this one built.
       - name: Save vcpkg cache
         if: always()
         uses: actions/cache/save@v4
         with:
           path: ${{ github.workspace }}/vcpkg_cache
-          key: nifi-vcpkg-${{ matrix.arch }}-osx-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Pack the app
-        run: |
-          cd "build/release-mac-${{ matrix.arch }}"
-          tar -cf "$GITHUB_WORKSPACE/melonDS-${{ matrix.arch }}.tar" melonDS.app
-      - uses: actions/upload-artifact@v7
-        with:
-          name: app-${{ matrix.arch }}
-          path: melonDS-${{ matrix.arch }}.tar
-
-  macos-universal:
-    name: macOS universal
-    needs: [firmware, macos]
-    runs-on: macos-26
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v8
-        with:
-          name: app-x86_64
-          path: x86_64
-      - uses: actions/download-artifact@v8
-        with:
-          name: app-arm64
-          path: arm64
+          key: nifi-vcpkg-universal-${{ runner.arch }}-${{ hashFiles('vcpkg.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/download-artifact@v8
         with:
           name: firmware
           path: melonDS_Nifi/firmware
       - name: Join the two and zip
         run: |
-          tar -xf x86_64/*.tar -C x86_64
-          tar -xf arm64/*.tar -C arm64
-          cp -a arm64/melonDS.app melonDS_Nifi/melonDS.app
-          lipo {x86_64,arm64}/melonDS.app/Contents/MacOS/melonDS -create -output melonDS_Nifi/melonDS.app/Contents/MacOS/melonDS
-          codesign --force --deep -s - melonDS_Nifi/melonDS.app
-          codesign --verify --deep --strict melonDS_Nifi/melonDS.app
-          lipo -info melonDS_Nifi/melonDS.app/Contents/MacOS/melonDS
-          otool -L melonDS_Nifi/melonDS.app/Contents/MacOS/melonDS
+          app=melonDS_Nifi/melonDS.app
+          cp -a build/release-mac-arm64/melonDS.app "$app"
+          lipo build/release-mac-{x86_64,arm64}/melonDS.app/Contents/MacOS/melonDS -create -output "$app/Contents/MacOS/melonDS"
+          codesign --force --deep -s - "$app"
+          codesign --verify --deep --strict "$app"
+          lipo "$app/Contents/MacOS/melonDS" -verify_arch x86_64 arm64
+          otool -L "$app/Contents/MacOS/melonDS"
           rm melonDS_Nifi/firmware/uds-esp32-setup.exe
           cp nifi-release/README.txt melonDS_Nifi/README-NiFi.txt
           cp LICENSE melonDS_Nifi/LICENSE.txt
@@ -208,7 +199,7 @@ jobs:
   release:
     name: Draft release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, macos-universal]
+    needs: [windows, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
