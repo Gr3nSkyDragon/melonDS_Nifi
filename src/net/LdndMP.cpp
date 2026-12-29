@@ -43,6 +43,10 @@ constexpr int kReplySlot = 1024; // melonDS's MPClientReplies: one per AID
 constexpr int kOpenRetryMs = 3000;
 constexpr int kApRetryMs = 5000;
 constexpr int kClientHoldMs = 300;
+// A DS that answers no CMD at all: melonDS then stops waiting the whole reply timeout for each, which halved its speed. Every
+// eighth still gets it, so that a slow adapter's replies are found again.
+constexpr unsigned kDeafAfter = 30;
+constexpr int kDeafWaitMs = 4;
 constexpr u8 kFallbackChannels[2] = {7, 1};
 
 bool MacEqual(const u8* a, const u8* b) { return std::memcmp(a, b, 6) == 0; }
@@ -109,6 +113,12 @@ void Retune(std::vector<u8>& frame, u8 channel)
 {
     for (size_t i = 36; i + 2 <= frame.size() && i + 2 + frame[i + 1] <= frame.size(); i += 2 + frame[i + 1])
         if (frame[i] == 3 && frame[i + 1] == 1) frame[i + 2] = channel;
+}
+
+// Whether two beacons say the same: the sequence number and the timestamp are the adapter's own.
+bool SameBeacon(const std::vector<u8>& a, const u8* b, size_t length)
+{
+    return a.size() == length && length >= 36 && !std::memcmp(a.data(), b, 22) && !std::memcmp(a.data() + 32, b + 32, length - 32);
 }
 
 // What the ACK shell beacons while the game is not hosting: another BSSID and no Nintendo element, nothing a DS can take for the
@@ -354,10 +364,11 @@ void LdndMP::ControlLoop()
         u16 tu;
         {
             std::unique_lock<std::mutex> lock(CtlLock);
-            CtlCv.wait_for(lock, std::chrono::milliseconds(20), [this] { return BeaconDirty || !Running; });
+            CtlCv.wait_for(lock, std::chrono::milliseconds(20), [this] { return BeaconArrived || !Running; });
             if (!Running) break;
             dirty = BeaconDirty;
             BeaconDirty = false;
+            BeaconArrived = false;
             beacon = LatestBeacon;
             lastAt = LastBeaconAt;
             tu = BeaconTu;
@@ -410,6 +421,10 @@ void LdndMP::ControlLoop()
         else
         {
             LogLine("beacon update: %s", Rf.Error().c_str());
+            {
+                std::lock_guard<std::mutex> lock(CtlLock);
+                BeaconDirty = true; // again
+            }
             if (++BeaconUpdateFailures >= 3)
             {
                 LogLine("ACK shell restarted");
@@ -475,10 +490,13 @@ int LdndMP::SendPacket(int inst, u8* data, int len, u64 timestamp)
         DownloadPlayHost = IsDownloadPlayBeacon(f.mpdu, f.length);
         {
             std::lock_guard<std::mutex> lock(CtlLock);
+            // Only news is worth an update: each one costs the adapter up to 16 ms of USB traffic. The control thread puts the room
+            // on air by itself when it was off (RoomOnAir).
+            if (!SameBeacon(LatestBeacon, f.mpdu, f.length)) BeaconDirty = true;
             LatestBeacon.assign(f.mpdu, f.mpdu + f.length);
             LastBeaconAt = std::chrono::steady_clock::now();
             BeaconTu = tu;
-            BeaconDirty = true;
+            BeaconArrived = true;
         }
         CtlCv.notify_one();
         if (InjectBeacons)
@@ -534,6 +552,7 @@ int LdndMP::SendPacket(int inst, u8* data, int len, u64 timestamp)
                 return len;
             }
             if (aid >= 1 && aid <= 15) ClientAid[MacKey(f.mpdu + 4)] = aid;
+            MissedInRow = 0; // a new join: the whole timeout again
         }
     }
     const bool group = f.mpdu[4] & 1;
@@ -659,7 +678,8 @@ u16 LdndMP::RecvReplies(int inst, u8* data, u64 timestamp, u16 aidmask)
     // The replies come back through the adapter's USB and ldnd's pipe a few ms after the CMD: waited for until every client
     // melonDS asks for has answered, or the timeout.
     ReplyWanted = aidmask;
-    ReplyCv.wait_for(lock, std::chrono::milliseconds(ReplyTimeoutMs),
+    const bool deaf = MissedInRow >= kDeafAfter && MissedInRow % 8 != 0;
+    ReplyCv.wait_for(lock, std::chrono::milliseconds(deaf ? std::min(kDeafWaitMs, ReplyTimeoutMs) : ReplyTimeoutMs),
                      [&] { return (ReplyMask & aidmask) == aidmask || !AwaitingReplies; });
     const u16 got = ReplyMask & aidmask;
     const double waited = MsSince(CmdSentAt);
@@ -682,8 +702,22 @@ u16 LdndMP::RecvReplies(int inst, u8* data, u64 timestamp, u16 aidmask)
         const std::vector<u8>& r = Replies[aid];
         std::memcpy(&data[(aid - 1) * kReplySlot], r.data(), r.size());
     }
-    if (got) RepliesHeard++;
-    else RepliesMissed++;
+    if (got)
+    {
+        RepliesHeard++;
+        MissedInRow = 0;
+    }
+    else
+    {
+        RepliesMissed++;
+        if (++MissedInRow == kDeafAfter)
+        {
+            Log(LogLevel::Warn, "USB Wi-Fi NiFi: the DS joined but answers nothing. The adapter may be sending too fast for a DS\n");
+            LogLine("no reply to %u CMDs in a row: the DS does not hear them (an adapter whose driver ignores the rate asked for, such as "
+                    "rtl8xxxu, sends them too fast for a DS). Waiting %d ms from now on, the whole timeout every eighth time",
+                    kDeafAfter, std::min(kDeafWaitMs, ReplyTimeoutMs));
+        }
+    }
     return got;
 }
 
@@ -835,6 +869,7 @@ void LdndMP::QuickAssociate(const u8* request)
         frame[33] = 0x84;
         QuickAssocAt[MacKey(request + 10)] = {std::chrono::steady_clock::now(), aid};
         ClientAid[MacKey(request + 10)] = aid;
+        MissedInRow = 0;
     }
     if (!Rf.Inject(frame, sizeof(frame), 4, false)) InjectFailures++;
     PcapFrame(frame, sizeof(frame));

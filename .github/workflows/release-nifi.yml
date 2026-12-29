@@ -85,6 +85,23 @@ jobs:
         env:
           MSYS2: ${{ steps.msys2.outputs.msys2-location }}
         run: .\build_melonDS_nifi.cmd nofw
+      # With nothing but Windows on PATH, as on a player's computer. SDL2.dll (sdl2-compat) shows a message box when it finds no
+      # SDL3.dll, so a missing one can hang this step until its timeout.
+      - name: Check that the packaged DLLs load
+        timeout-minutes: 3
+        shell: powershell
+        run: |
+          $dir = (Resolve-Path build\release-nifi\package).Path
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          if ((Select-String -Path "$dir\SDL2.dll" -Pattern 'SDL3\.dll' -Quiet) -and -not (Test-Path "$dir\SDL3.dll")) { throw 'SDL3.dll is missing' }
+          Add-Type -Namespace W -Name K -MemberDefinition '[DllImport("kernel32", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr LoadLibraryEx(string f, IntPtr h, uint flags);'
+          $bad = 0
+          foreach ($dll in Get-ChildItem $dir -Filter *.dll) {
+            if ([W.K]::LoadLibraryEx($dll.FullName, [IntPtr]::Zero, 8) -eq [IntPtr]::Zero) {
+              Write-Host "$($dll.Name): error $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"; $bad++
+            }
+          }
+          if ($bad) { throw "$bad DLLs do not load" }
       - uses: actions/download-artifact@v8
         with:
           name: firmware

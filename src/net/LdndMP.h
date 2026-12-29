@@ -118,7 +118,8 @@ private:
     std::mutex CtlLock;
     std::condition_variable CtlCv;
     std::vector<u8> LatestBeacon; // the MPDU
-    bool BeaconDirty = false;
+    bool BeaconDirty = false; // LatestBeacon says something else than the last one handed to the adapter
+    bool BeaconArrived = false;
     std::chrono::steady_clock::time_point LastBeaconAt;
     u16 BeaconTu = 0;
     // The ACK shell as started (control thread only).
@@ -149,6 +150,7 @@ private:
     u16 CmdSeq = 0;
     std::chrono::steady_clock::time_point CmdSentAt, FirstReplyAt;
     std::map<u64, u16> ClientAid;
+    unsigned MissedInRow = 0; // CMDs without a reply since the last one
 
     AckMode Ack = AckMode::WithCmd;
     u16 AckCount = 0x0054;

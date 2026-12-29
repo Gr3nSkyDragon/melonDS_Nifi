@@ -70,6 +70,14 @@ copy /y "%BUILD%\melonDS\melonDS.exe" "%OUT%\" >nul || exit /b 1
 echo == Qt's DLLs and plugins
 windeployqt6 --release --no-translations --no-system-d3d-compiler --no-opengl-sw "%OUT%\melonDS.exe" >nul || exit /b 1
 
+rem MSYS2's SDL2 is now sdl2-compat, which loads SDL3.dll by name at run time: no import table lists it, so it is copied here.
+if exist "%UCRT%\SDL2.dll" copy /y "%UCRT%\SDL2.dll" "%OUT%\" >nul
+findstr /m /c:"SDL3.dll" "%OUT%\SDL2.dll" >nul 2>nul
+if not errorlevel 1 (
+    echo == SDL3.dll, for sdl2-compat
+    copy /y "%UCRT%\SDL3.dll" "%OUT%\" >nul || exit /b 1
+)
+
 echo == The other DLLs from MSYS2
 rem Every DLL that melonDS.exe, or a DLL or plugin already copied, imports from UCRT64, until a pass finds none missing.
 :deps
