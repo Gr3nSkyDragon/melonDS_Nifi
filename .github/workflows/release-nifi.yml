@@ -94,12 +94,17 @@ jobs:
           $dir = (Resolve-Path build\release-nifi\package).Path
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           if ((Select-String -Path "$dir\SDL2.dll" -Pattern 'SDL3\.dll' -Quiet) -and -not (Test-Path "$dir\SDL3.dll")) { throw 'SDL3.dll is missing' }
-          Add-Type -Namespace W -Name K -MemberDefinition '[DllImport("kernel32", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr LoadLibraryEx(string f, IntPtr h, uint flags);'
+          Add-Type -Namespace W -Name K -MemberDefinition '[DllImport("kernel32", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr LoadLibraryEx(string f, IntPtr h, uint flags);
+            [DllImport("kernel32", SetLastError=true, CharSet=CharSet.Unicode)] public static extern bool SetDllDirectory(string d);'
+          # SDL2.dll looks for SDL3.dll in the program's folder: PowerShell's here, melonDS's on a player's computer.
+          if (-not [W.K]::SetDllDirectory($dir)) { throw 'SetDllDirectory failed' }
+          Write-Host "::notice::SDL2.dll $((Get-Item "$dir\SDL2.dll").Length) bytes, SDL3.dll $((Get-Item "$dir\SDL3.dll" -ErrorAction SilentlyContinue).Length) bytes"
           $bad = 0
           foreach ($dll in Get-ChildItem $dir -Filter *.dll) {
             if ([W.K]::LoadLibraryEx($dll.FullName, [IntPtr]::Zero, 8) -eq [IntPtr]::Zero) {
-              Write-Host "$($dll.Name): error $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"; $bad++
+              Write-Host "::error::$($dll.Name): error $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"; $bad++
             }
+            if ($dll.Name -like 'SDL*') { Write-Host "::notice::$($dll.Name) loaded" }
           }
           if ($bad) { throw "$bad DLLs do not load" }
       - uses: actions/download-artifact@v8
